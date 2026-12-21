@@ -1,0 +1,50 @@
+# Fork de Felo: arma solo el MSI de Windows con el arreglo de #1510 (PR #1685),
+# sin tag ni release. El instalador queda como artifact de la corrida.
+name: felo-msi
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [felo]
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.98.1"
+
+jobs:
+  msi:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Rust toolchain (pinned)
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Tests del cliente (incluye --stay)
+        shell: bash
+        run: cargo test --manifest-path clients/core/Cargo.toml
+      - name: Build the MSI
+        shell: pwsh
+        run: |
+          $version = python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])"
+          clients/windows/packaging/build-msi.ps1 -HostPython python -Version $version
+          python -I scripts/ci/check_msi.py tables "clients/windows/packaging/out/Freefall-$version-x64.msi"
+          if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item "clients/windows/packaging/out/Freefall-$version-x64.msi" out/Freefall-windows-x64-felo.msi
+          (Get-FileHash out/Freefall-windows-x64-felo.msi -Algorithm SHA256).Hash | Out-File out/SHA256.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: freefall-msi-felo
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
