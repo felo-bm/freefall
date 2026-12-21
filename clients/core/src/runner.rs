@@ -85,8 +85,10 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     // (Client::poll_user before every command); drive points and keys
     // refused outside the target in Private mode (keys::require_on_target).
     // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    // Fork felo: drive is allowed, bound to one app (--private) and only after
+    // the terminal consent in consent::Gate::drive (asked on every real run).
+    if a.mode == Mode::Drive && a.private.is_none() {
+        return Err("drive mode acts on one app: add --private APP, for example --private notepad".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -104,7 +106,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--stay SECONDS]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--stay SECONDS]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -254,6 +256,15 @@ pub fn run_with_output(
             binding: hooks.target,
             name: name.clone(),
         };
+    }
+    // Drive moves the real mouse and keyboard: a real run asks for it in the
+    // terminal every time, before anything connects. A --fake run has no
+    // consent gate and only drives the fake backends.
+    if a.mode == Mode::Drive {
+        if let Some(gate) = &mut hooks.consent {
+            gate.drive(a.private.as_deref().unwrap_or("this app"), &mut output)?;
+        }
+        cfg.drive_consent = true;
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
@@ -885,7 +896,14 @@ mod tests {
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert!(
+            parse_args(&s(&["--mode", "drive"])).unwrap_err().contains("--private"),
+            "drive binds one app"
+        );
+        assert_eq!(
+            parse_args(&s(&["--mode", "drive", "--private", "notepad"])).unwrap().mode,
+            Mode::Drive
+        );
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()

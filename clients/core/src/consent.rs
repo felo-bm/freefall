@@ -135,6 +135,27 @@ impl Gate {
         output_sharing(&self.sharing, output);
         Ok(())
     }
+
+    /// Fork felo: drive mode posts real mouse and keyboard input. Asked on
+    /// every run, never remembered, and `--yes` does not answer it: the user
+    /// types the word `drive`.
+    pub fn drive(&mut self, app: &str, output: &mut dyn FnMut(String)) -> Result<(), String> {
+        let question = format!(
+            "DRIVE mode moves your real mouse and types on your real keyboard in {app:?}. \
+             Esc twice stops everything; touching the mouse or keyboard pauses it. \
+             Sends, deletes, payments and passwords are always denied by this client. \
+             Type drive and Enter to allow it for this run: "
+        );
+        let answer = (self.ask)(&question);
+        if answer.as_deref().is_some_and(|a| a.trim().eq_ignore_ascii_case("drive")) {
+            output(format!("drive: allowed for this run in {app:?}"));
+            return Ok(());
+        }
+        Err(match answer {
+            None => "drive refused: it needs your typed yes in a terminal, and no one could answer".into(),
+            Some(_) => "drive refused: you did not type drive".into(),
+        })
+    }
 }
 
 fn output_sharing(sharing: &Option<String>, output: &mut dyn FnMut(String)) {
@@ -216,6 +237,22 @@ mod tests {
             answers.pop().flatten()
         });
         (Gate::new(Some(path.to_path_buf()), yes, ask), asked)
+    }
+
+    #[test]
+    fn drive_needs_the_typed_word_every_time_and_yes_does_not_answer_it() {
+        let d = dir("drive");
+        let path = d.join(".freefall").join(FILE);
+        let mut out = Vec::new();
+        let (mut g, asked) = gate(&path, true, &[Some("drive\n"), Some("\n"), Some("y\n"), None, Some(" DRIVE ")]);
+        g.drive("notepad", &mut |l| out.push(l)).unwrap();
+        assert!(asked.borrow()[0].contains("\"notepad\""), "{:?}", asked.borrow());
+        assert!(g.drive("notepad", &mut |l| out.push(l)).is_err(), "Enter alone is not a yes");
+        assert!(g.drive("notepad", &mut |l| out.push(l)).is_err(), "y is not a yes");
+        assert!(g.drive("notepad", &mut |l| out.push(l)).is_err(), "no terminal");
+        g.drive("notepad", &mut |l| out.push(l)).unwrap();
+        assert_eq!(asked.borrow().len(), 5, "asked on every run, --yes included");
+        assert!(!path.exists(), "a drive yes is never stored");
     }
 
     #[test]

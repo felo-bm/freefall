@@ -31,7 +31,9 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
       - name: Tests del cliente (incluye --stay)
         shell: bash
-        run: cargo test --manifest-path clients/core/Cargo.toml
+        run: |
+          cargo test --manifest-path clients/core/Cargo.toml
+          cargo test --manifest-path clients/windows/Cargo.toml
       - name: Build the MSI
         shell: pwsh
         run: |
