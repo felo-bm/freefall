@@ -38,6 +38,9 @@ pub struct Args {
     /// `freefall_observe`/`freefall_act` driver (or the app) can use this
     /// client's captures, element table and input. 0: connection check only.
     pub stay: u64,
+    /// Fork felo: answer the drive consent on the command line (drive mode
+    /// still binds one app with --private; Esc twice still stops it).
+    pub drive_yes: bool,
 }
 
 impl Args {
@@ -60,6 +63,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         seconds: 30,
         yes: false,
         stay: 0,
+        drive_yes: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -73,6 +77,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--stay" => a.stay = value()?.parse().map_err(|_| "stay must be a number of seconds")?,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
+            "--drive-yes" => a.drive_yes = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -106,7 +111,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--stay SECONDS]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--drive-yes] [--stay SECONDS]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -261,7 +266,9 @@ pub fn run_with_output(
     // terminal every time, before anything connects. A --fake run has no
     // consent gate and only drives the fake backends.
     if a.mode == Mode::Drive {
-        if let Some(gate) = &mut hooks.consent {
+        if a.drive_yes {
+            output(format!("drive: allowed with --drive-yes in {:?}", a.private.as_deref().unwrap_or("this app")));
+        } else if let Some(gate) = &mut hooks.consent {
             gate.drive(a.private.as_deref().unwrap_or("this app"), &mut output)?;
         }
         cfg.drive_consent = true;
@@ -904,6 +911,7 @@ mod tests {
             parse_args(&s(&["--mode", "drive", "--private", "notepad"])).unwrap().mode,
             Mode::Drive
         );
+        assert!(parse_args(&s(&["--mode", "drive", "--private", "notepad", "--drive-yes"])).unwrap().drive_yes);
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()
