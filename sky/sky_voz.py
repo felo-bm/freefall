@@ -33,8 +33,8 @@ SR, TRAMO = 16000, 480  # 30 ms
 SIN_VENTANA = 0x08000000
 CASA = pathlib.Path.home() / ".sky"
 VOSK = os.environ.get("SKY_VOSK", r"C:\tools\vosk\vosk-model-small-es-0.42")
-# Solo nombres: con "Sky" o una orden en la pista, Whisper podria escribirla al oir un ruido.
-PISTA = "Bloc de notas, Paint, GeForce NOW, Path of Exile."
+# Lo que Whisper inventa cuando oye un ruido: sale de los subtitulos con que lo entrenaron.
+INVENTOS = re.compile(r"suscr[ií]b|gracias por ver|subt[ií]tulos|amara\.org|dale like|activa la campan", re.I)
 MODELO = os.environ.get("SKY_MODELO", "claude-haiku-5-5")
 # Las unicas que se pueden manejar por voz: una frase mal entendida nunca abre otra cosa.
 # El Bloc de notas no va: reabre solo todas las pestanas viejas, claves incluidas, y la captura le llega a Claude.
@@ -55,6 +55,16 @@ Contestá SOLO un JSON en una línea, sin markdown, con una de estas formas:
 {"accion":"hacer","app":"<proceso>","segundos":<30 a 240>,"tarea":"<qué hacer, en pasos que se vean en pantalla>"}
 {"accion":"abrir","app":"<proceso>"} (si solo piden abrir la app o volver a ella)
 {"accion":"decir","texto":"<una frase corta en castellano rioplatense>"}
+{"accion":"ignorar"} (no te habla a vos)
+{"accion":"parar"} (quiere que frenes lo que estás haciendo)
+{"accion":"cambiar","app":"<proceso>","segundos":<30 a 240>,"tarea":"<lo que hay que hacer ahora>"} (corrige lo que estás haciendo: se frena y se sigue con esto, sobre lo que ya quedó en pantalla)
+Cada mensaje empieza con el estado entre corchetes: si estás trabajando y en qué, y si la persona te llamó por tu nombre.
+Seguís escuchando mientras trabajás, así que muchas frases no son para vos: la persona habla con otra gente, por teléfono, o suena un video. Cómo decidir:
+- Si te llamó por tu nombre, es para vos.
+- Si no te llamó, es para vos solo si se refiere claramente a lo que estás haciendo o acabás de hacer, o contesta algo que preguntaste. Todo lo demás es "ignorar". Ante la duda, "ignorar": nunca contestes para preguntar si te hablaban.
+- Si no te llamó y nombra a otra persona, o pide algo que vos no hacés (mandar, llamar, avisar), le habla a otro: "ignorar". No contestes que no podés.
+- Trabajando, no frenes porque la persona hable. "parar" es solo cuando pide clarito que frenes vos. Un "pará" metido en una charla con otro ("pará, ¿y a qué hora era?", "pará que te cuento") es "ignorar". Un "pará" o "frená" solo, sin una charla alrededor, es "parar".
+- Trabajando, si pide sumar algo sin apuro ("después hacé un árbol", "y agregale pasto"), es "hacer": se hace al terminar lo de ahora. Si corrige lo que está saliendo mal o cambia de idea ("no, más grande", "mejor un perro"), es "cambiar".
 Apps que podés usar (proceso: qué es): %s. Para cualquier otra app, usá "decir" y contá que no la manejás.
 El pedido viene de un dictado y puede tener palabras mal entendidas: leelo en voz alta y buscá qué orden suena igual. "Averil Paint" es "abrí el Paint"; "paso fexile" o "pos of exile" es Path of Exile. Nunca escribas en la pantalla una palabra rara que salga de un pedido mal entendido. Si no se entiende qué quiere, preguntalo con "decir".
 Te acordás de los pedidos anteriores: "otra vez", "ahí mismo" o "ahora más grande" se refieren a eso. Pero cada tarea es solo el pedido de ahora: si el anterior falló, no lo repitas ni pidas revisarlo.
@@ -73,6 +83,7 @@ def decir_en_pantalla(texto):
 
 
 MUDO = False  # las pruebas (--eco) no hacen ruido
+ECO_S = float(os.environ.get("SKY_ECO_S", 1))  # cuanto dura una tarea de mentira en --eco
 
 
 def tono(*notas):
@@ -114,7 +125,7 @@ def microfono():
     nombres = [soundcard.default_microphone().name] + [m.name for m in soundcard.all_microphones()]
     sirven = [n for n in nombres if not any(v in n.lower() for v in NO_USAR)]
     if not sirven:
-        raise SystemExit("No encuentro un microfono que no sea el de los auriculares.")
+        raise RuntimeError("no hay un microfono que no sea el de los auriculares")
     return sirven[0]
 
 
@@ -177,30 +188,36 @@ def entender(texto):
         d = {}
     if d.get("accion") == "decir" and str(d.get("texto") or "").strip():
         return {"accion": "decir", "texto": str(d["texto"]).strip()[:300]}
+    if d.get("accion") in ("ignorar", "parar"):
+        return {"accion": d["accion"]}
     if d.get("accion") == "abrir" and d.get("app") in APPS:
         return {"accion": "abrir", "app": d["app"]}
     tarea = " ".join(str(d.get("tarea") or "").replace('"', "'").split())[:1500]
-    if d.get("accion") == "hacer" and d.get("app") in APPS and tarea:
+    if d.get("accion") in ("hacer", "cambiar") and d.get("app") in APPS and tarea:
         try:
             segundos = min(240, max(30, int(d.get("segundos") or 90)))
         except (TypeError, ValueError):
             segundos = 90
-        return {"accion": "hacer", "app": d["app"], "segundos": segundos, "tarea": tarea}
+        return {"accion": d["accion"], "app": d["app"], "segundos": segundos, "tarea": tarea}
     return {"accion": "decir", "texto": "No entendí qué hacer con eso."}
 
 
 class Sky:
+    """Escucha, decide y trabaja en hilos distintos: que la persona hable no frena la tarea."""
+
     def __init__(self, lanzador, eco, cartel=None):
         self.lanzador, self.eco, self.cartel = lanzador, eco, cartel
         self.mente = Mente()
-        self.tarea = None  # el proceso que esta manejando la compu
+        self.ahora = None  # lo que esta haciendo
+        self.proceso = None  # el que esta manejando la compu
         self.parada = False
-        self.llamado = 0.0
+        self.llamado = 0.0  # hasta cuando escucha sin que le digan "Sky"
         self.hablando = threading.Event()
         self.otro = None  # quien mas usa el microfono
-        self.pedidos = queue.Queue()
+        self.pedidos, self.tareas = queue.Queue(), queue.Queue()
         self.fin = threading.Event()
         threading.Thread(target=self.atender, daemon=True).start()
+        threading.Thread(target=self.trabajar, daemon=True).start()
 
     def ver(self, estado, texto=None, segundos=0, trabajando=False):
         if self.otro and self.otro.quien and estado == "Te escucho":
@@ -215,46 +232,69 @@ class Sky:
         if self.otro and self.otro.quien:
             self.ver("Te escucho", "Cuando lo suelte, tocame de nuevo.", 5)
             return
-        hasta = self.llamado = time.time() + segundos
+        self.seguir_oyendo(segundos)
         self.ver("Decime, te escucho", "", 0, self.trabajando())
         tono(880)
 
+    def seguir_oyendo(self, segundos):
+        hasta = self.llamado = time.time() + segundos
+
         def vencer():
-            if self.llamado == hasta and not self.trabajando():
+            if self.llamado == hasta and not self.activa():
                 self.ver("Te escucho")
 
-        threading.Timer(segundos + 1, vencer).start()
+        reloj = threading.Timer(segundos + 1, vencer)
+        reloj.daemon = True
+        reloj.start()
 
     def trabajando(self):
-        return self.tarea is not None and self.tarea.poll() is None
+        return self.ahora is not None or self.tareas.unfinished_tasks > 0
 
-    def oir(self, pedido):
-        """Lo que vino despues de "Sky"."""
-        if PARAR.match(pedido):
+    def activa(self):
+        """Ya esta en tema: no hace falta decir "Sky" en cada frase. Dura hasta un rato despues de terminar."""
+        return self.trabajando() or self.pedidos.unfinished_tasks > 0
+
+    def oir(self, pedido, por_nombre=True):
+        if por_nombre and PARAR.match(pedido):
             self.parar()
-        elif DORMIR.match(pedido):
+        elif por_nombre and DORMIR.match(pedido):
             self.parar()
             self.fin.set()
         elif not pedido.strip():
-            self.llamar()  # dijo "Sky" y paro: lo proximo es el pedido
-        elif self.trabajando():
-            self.decir("Estoy con lo anterior. Decime pará y arranco con esto.")
+            self.llamar()
         else:
-            tono(880, 1175)
-            self.ver("Pensando", pedido)
-            self.pedidos.put(pedido)
+            if por_nombre:
+                tono(880, 1175)
+                if not self.trabajando():
+                    self.ver("Pensando", pedido)
+            self.pedidos.put((pedido, por_nombre))
+
+    def estado(self, por_nombre):
+        haciendo = self.ahora["tarea"][:300] if self.ahora else ""
+        return (f"[{'Estás trabajando en: ' + haciendo if haciendo else 'No estás haciendo nada'}. "
+                f"{'Te llamó por tu nombre' if por_nombre else 'No dijo tu nombre'}.]")
 
     def atender(self):
         while True:
-            pedido = self.pedidos.get()
+            pedido, por_nombre = self.pedidos.get()
             try:
                 t0 = time.time()
-                d = self.mente.decidir(pedido)
+                d = self.mente.decidir(f"{self.estado(por_nombre)} {pedido}")
                 decir_en_pantalla(f"decidí en {time.time() - t0:.1f} s: {json.dumps(d, ensure_ascii=False)}")
-                if d["accion"] == "decir":
+                if d["accion"] == "ignorar":
+                    if not self.trabajando():
+                        self.ver("Te escucho", "")
+                elif d["accion"] == "parar":
+                    self.parar()
+                elif d["accion"] == "decir":
                     self.decir(d["texto"])
-                elif not self.eco:
-                    self.hacer(d)
+                    self.seguir_oyendo(12)  # por si le contestan
+                else:
+                    if d["accion"] == "cambiar":
+                        self.parar(avisar=False)
+                    elif self.trabajando():
+                        self.ver("Trabajando · te sigo escuchando", f"Anotado, lo hago después: {d.get('tarea', '')}"[:200], trabajando=True)
+                    self.tareas.put(d)
             except Exception as e:  # noqa: BLE001  (que un error no lo deje sordo)
                 decir_en_pantalla(f"error: {e!r}")
                 self.ver("Te escucho", "Se me rompió algo. Está en .sky\\sky.log", 10)
@@ -262,36 +302,79 @@ class Sky:
             finally:
                 self.pedidos.task_done()
 
+    def trabajar(self):
+        while True:
+            d = self.tareas.get()
+            self.ahora, self.parada, aviso = {"tarea": f"abrir {APPS[d['app']]}", **d}, False, ""
+            try:
+                aviso = self.hacer(d)
+            except Exception as e:  # noqa: BLE001
+                decir_en_pantalla(f"error: {e!r}")
+                aviso = "Che, se me rompió algo y no lo hice."
+            finally:
+                self.ahora = None
+                self.tareas.task_done()
+            if aviso and not self.trabajando():  # si queda algo anotado, avisa al terminar todo
+                self.seguir_oyendo(15)
+                self.decir(*aviso) if isinstance(aviso, tuple) else self.decir(aviso)
+
     def hacer(self, d):
-        self.parada = False
+        """Hace una tarea y devuelve lo que hay que contar: (en voz alta, en el cartel), o nada si la frenaron."""
         nombre = APPS[d["app"]].split(",")[0]
         solo_abrir = d["accion"] == "abrir"
-        self.ver("Trabajando · decí «pará» para frenarme", f"Abro {nombre}" if solo_abrir else f"{nombre}: {d['tarea']}"[:220], trabajando=True)
-        pwsh = shutil.which("pwsh") or str(pathlib.Path.home() / "AppData/Local/Programs/PowerShell7/pwsh.exe")
-        self.tarea = subprocess.Popen(
-            [pwsh, "-NoProfile", "-File", self.lanzador, "-App", d["app"],
-             *(["-SoloAbrir"] if solo_abrir else ["-Segundos", str(d["segundos"]), "-Tarea", d["tarea"]])],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=SIN_VENTANA)
-        salida = self.tarea.communicate()[0].decode("utf-8", errors="replace")
-        print(salida, flush=True)
-        codigo, self.tarea = self.tarea.returncode, None
-        bien = codigo == 0 and not self.parada
-        self.mente.novedad = "la tarea anterior " + ("terminó" if bien else "la frenó la persona" if self.parada else "no terminó bien")
-        self.ver("Te escucho", f"No pude poner {nombre} adelante." if codigo == 3 else "Listo." if bien else "Frené." if self.parada else "No lo pude terminar.", 8)
-        tono(*((1175, 1568) if bien else (440, 300)))
+        self.ver("Trabajando · te sigo escuchando", f"Abro {nombre}" if solo_abrir else f"{nombre}: {d['tarea']}"[:220], trabajando=True)
+        if self.eco:  # prueba: hace de cuenta que trabaja
+            hasta = time.time() + ECO_S
+            while time.time() < hasta and not self.parada:
+                time.sleep(0.1)
+            codigo, resumen = 0, "done | (prueba)"
+        else:
+            pwsh = shutil.which("pwsh") or str(pathlib.Path.home() / "AppData/Local/Programs/PowerShell7/pwsh.exe")
+            self.proceso = subprocess.Popen(
+                [pwsh, "-NoProfile", "-File", self.lanzador, "-App", d["app"],
+                 *(["-SoloAbrir"] if solo_abrir else ["-Segundos", str(d["segundos"]), "-Tarea", d["tarea"]])],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=SIN_VENTANA)
+            if self.parada:  # lo frenaron justo cuando arrancaba
+                self.proceso.kill()
+            salida = self.proceso.communicate()[0].decode("utf-8", errors="replace")
+            print(salida, flush=True)
+            codigo, self.proceso = self.proceso.returncode, None
+            resumen = (re.findall(r"^Resumen: (.*?)\r?$", salida, re.M) or [""])[-1]
+        como, _, que = resumen.partition(" | ")
+        if self.parada:
+            self.mente.novedad = "la persona frenó la tarea"
+            self.ver("Te escucho", "Listo, frené.", 8)
+            tono(440, 300)
+            return None
+        if codigo == 0:
+            self.mente.novedad = "terminaste la tarea"
+            return "Che, ya terminé.", f"Che, terminé. {'Abrí ' + nombre + '.' if solo_abrir else que}"
+        self.mente.novedad = "la tarea no terminó bien"
+        if codigo == 3:
+            return f"Che, no pude poner {nombre} adelante."
+        if como in ("max_turns", "timeout"):
+            return "Che, quedó a medias: se me acabó el tiempo. Decime seguí y lo sigo."
+        return "Che, se frenó antes de terminar. Fijate cómo quedó.", f"Che, se frenó antes de terminar. {que}"
 
-    def parar(self):
-        if not self.trabajando():
+    def parar(self, avisar=True):
+        """Frena lo que esta haciendo y olvida lo anotado."""
+        if avisar:
+            while not self.tareas.empty():
+                self.tareas.get_nowait()
+                self.tareas.task_done()
+        if self.ahora is None:
             return
         self.parada = True
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.tarea.pid)], capture_output=True, creationflags=SIN_VENTANA, check=False)
-        soltar()
+        if p := self.proceso:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True, creationflags=SIN_VENTANA, check=False)
+            soltar()
         decir_en_pantalla("frené la tarea")
 
-    def decir(self, texto):
-        decir_en_pantalla(f"Sky: {texto}")
-        self.ver("Te escucho", texto, 12)
-        if self.eco:
+    def decir(self, texto, escrito=""):
+        decir_en_pantalla(f"Sky: {escrito or texto}")
+        trabajando = self.trabajando()
+        self.ver("Trabajando · te sigo escuchando" if trabajando else "Te escucho", escrito or texto, 60 if escrito else 15, trabajando)
+        if self.eco or (self.otro and self.otro.quien):  # en una llamada o un dictado no habla encima: queda escrito
             return
         self.hablando.set()  # que no se escuche a si mismo por el parlante
         try:
@@ -318,42 +401,62 @@ def soltar():
             u.keybd_event(tecla, 0, 2, 0)
 
 
-def tramos(archivo, ocupado=lambda: False):
-    """Pedazos de 30 ms. Mientras `ocupado`, cierra el microfono y da None."""
+def tramos(archivo, ocupado=lambda: False, avisar=lambda mal: None):
+    """Pedazos de 30 ms. Mientras `ocupado`, cierra el microfono y da None. Si el microfono se corta, lo vuelve a abrir."""
+    fallas = 0
     while True:
         while ocupado():
             yield None
             time.sleep(0.2)
-        entrada = ["-re", "-i", archivo] if archivo else ["-f", "dshow", "-audio_buffer_size", "50", "-i", f"audio={microfono()}"]
-        proc = subprocess.Popen(["ffmpeg", "-v", "error", "-nostdin", *entrada, "-ar", str(SR), "-ac", "1", "-f", "s16le", "-"],
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=SIN_VENTANA)
-        PROCESOS[:] = [proc]
-        cola = queue.Queue()
-
-        def leer(proc=proc, cola=cola):
-            while len(datos := proc.stdout.read(TRAMO * 2)) == TRAMO * 2:
-                cola.put(datos)
-            cola.put(None)
-
-        threading.Thread(target=leer, daemon=True).start()
         try:
-            while not ocupado():
+            entrada = ["-re", "-i", archivo] if archivo else ["-f", "dshow", "-audio_buffer_size", "50", "-i", f"audio={microfono()}"]
+            proc = subprocess.Popen(["ffmpeg", "-v", "error", "-nostdin", *entrada, "-ar", str(SR), "-ac", "1", "-f", "s16le", "-"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=SIN_VENTANA)
+        except (OSError, RuntimeError) as e:  # sin microfono por un momento: se reintenta abajo
+            decir_en_pantalla(f"microfono: {e!r}")
+            proc = None
+        cola = queue.Queue()
+        if proc:
+            PROCESOS[:] = [proc]
+
+            def leer(proc=proc, cola=cola):
+                while len(datos := proc.stdout.read(TRAMO * 2)) == TRAMO * 2:
+                    cola.put(datos)
+                cola.put(None)
+
+            threading.Thread(target=leer, daemon=True).start()
+        try:
+            while proc and not ocupado():
                 try:
                     datos = cola.get(timeout=8)
                 except queue.Empty:
-                    raise SystemExit("El micrófono no entrega audio. Desenchufá y volvé a enchufar la webcam.") from None
+                    break
                 if datos is None:
                     if archivo:
                         return
-                    raise SystemExit("Se cortó el micrófono. Volvé a abrir Sky.")
+                    break
+                if fallas:
+                    decir_en_pantalla("el microfono volvio")
+                    avisar(False)
+                    fallas = 0
                 yield datos
+            else:
+                if proc:
+                    continue  # lo pidio otra app
         finally:
-            proc.kill()
-            proc.wait()
+            if proc:
+                proc.kill()
+                proc.wait()
+        fallas += 1
+        decir_en_pantalla(f"se corto el microfono ({fallas}): lo abro de nuevo")
+        if fallas == 3:
+            avisar(True)
+        yield None
+        time.sleep(min(fallas, 10))
 
 
-def frases(fuente, sordo):
-    """Corta el audio en frases: arrancan con 90 ms de voz y terminan con 0,7 s de silencio."""
+def frases(fuente, sordo, en_tema=lambda: False):
+    """Corta el audio en frases: arrancan con 90 ms de voz y terminan con 0,7 s de silencio (1,1 en tema: al pedir algo se piensa)."""
     antes, frase, voz, silencio = collections.deque(maxlen=12), None, 0, 0
     niveles = collections.deque([0.003] * 20, maxlen=170)  # 5 s
     for datos in fuente:
@@ -374,7 +477,7 @@ def frases(fuente, sordo):
             continue
         frase.append(datos)
         silencio = 0 if hay else silencio + 1
-        if silencio >= 23 or len(frase) >= 500:  # 15 s como mucho
+        if silencio >= (37 if en_tema() else 23) or len(frase) >= 800:  # 24 s como mucho
             yield b"".join(frase)
             frase, voz = None, 0
             antes.clear()
@@ -388,7 +491,7 @@ class Oido:
         vosk.SetLogLevel(-1)
         self.vosk, self.modelo = vosk, vosk.Model(VOSK)
         self.gramatica = json.dumps([*SUENA_A_SKY, *SUENA_A_PARAR, *TRAMPA, "[unk]"], ensure_ascii=False)
-        self.whisper = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=4)
+        self.whisper = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=max(4, (os.cpu_count() or 4) - 1))
 
     def por_arriba(self, pcm):
         r = self.vosk.KaldiRecognizer(self.modelo, SR, self.gramatica)
@@ -396,10 +499,12 @@ class Oido:
         return json.loads(r.FinalResult())["text"]
 
     def texto(self, pcm):
+        """Medido con frases reales: beam 5 y sin pista de nombres entiende bastante mejor. Con pista, ante un ruido, la repite."""
         x = nivelar(pcm).astype("float32") / 32768
         segs, _ = self.whisper.transcribe(x, language="es", condition_on_previous_text=False, without_timestamps=True,
-                                          beam_size=1, initial_prompt=PISTA)
-        return " ".join(s.text.strip() for s in segs if s.no_speech_prob < 0.8).strip()
+                                          beam_size=5, vad_filter=True)
+        texto = " ".join(s.text.strip() for s in segs if s.no_speech_prob < 0.8 and s.avg_logprob > -1.2).strip()
+        return "" if INVENTOS.search(texto) else texto
 
 
 def nivelar(pcm):
@@ -458,38 +563,39 @@ def escuchar(sky, archivo):
     decir_en_pantalla("escuchando: decí «Sky, ...». «Sky, pará» frena y «Sky, dormite» apaga.")
     sky.ver("Te escucho", "Decí «Sky, abrí el Paint y dibujá un sol».", 10)
     tono(880, 1175, 1568)
-    for pcm in frases(tramos(archivo, lambda: bool(sky.otro and sky.otro.quien)), sky.hablando.is_set):
-        t0, aprox = time.time(), oido.por_arriba(pcm)
-        if sky.trabajando() and suena_a_parar(aprox):
+
+    def mal(si):
+        sky.ver("Te escucho", "No me llega el micrófono. Sigo probando; si no vuelve, desenchufá y enchufá la webcam." if si else "Volvió el micrófono.", 0 if si else 5, sky.trabajando())
+
+    fuente = tramos(archivo, lambda: bool(sky.otro and sky.otro.quien), mal)
+    for pcm in frases(fuente, sky.hablando.is_set, lambda: sky.activa() or sky.llamado > time.time()):
+        t0, dura, aprox = time.time(), len(pcm) / 2 / SR, oido.por_arriba(pcm)
+        # "Sky, pará" cortito frena al toque, sin esperar a Whisper. Un "pará" suelto lo decide la mente: puede ser para otro.
+        if sky.trabajando() and dura < 3 and suena_a_sky(aprox) and suena_a_parar(aprox):
             sky.parar()
             continue
-        if sky.llamado and time.time() - len(pcm) / 2 / SR > sky.llamado:
-            sky.llamado = 0.0
-            sky.ver("Te escucho")
-        if not sky.llamado and not suena_a_sky(aprox):
+        en_tema = sky.activa() or t0 - dura < sky.llamado
+        if not en_tema and not suena_a_sky(aprox):
             if not capaz_sky(aprox) or time.time() - dudosa < 6:
                 if archivo:
                     decir_en_pantalla(f"descartada: {aprox!r}")
                 continue
             dudosa = time.time()
         m = SKY.match(texto := oido.texto(pcm))
-        if archivo or m:  # lo que no era para Sky no se muestra ni se anota
+        if archivo or m:  # lo que no era para Sky no se anota
             decir_en_pantalla(f"oí en {time.time() - t0:.1f} s: {texto!r}")
         if m:
-            sky.llamado = 0.0
             sky.oir(m.group(1))
-        elif sky.llamado and texto:
-            sky.llamado = 0.0
-            decir_en_pantalla(f"oí después de Sky: {texto!r}")
-            sky.oir(texto)
-        elif not archivo:
-            decir_en_pantalla(f"oí algo de {len(pcm) / 2 / SR:.1f} s que no era para Sky")  # sin lo que decia
-            if not sky.trabajando():
-                sky.ver("Te escucho", "Oí algo, pero no «Sky» al principio.", 3)
+        elif en_tema and texto:
+            sky.oir(texto, por_nombre=False)
+        elif not archivo and not en_tema:
+            sky.ver("Te escucho", "Oí algo, pero no «Sky» al principio.", 3)
         if sky.fin.is_set():
             return
     if archivo:
         sky.pedidos.join()
+        sky.tareas.join()
+        time.sleep(0.3)
 
 
 def main():
@@ -514,7 +620,8 @@ def main():
         sky = Sky(a.lanzador, a.eco)
         for f in a.frase:
             sky.oir(f)
-        sky.pedidos.join()
+            sky.pedidos.join()
+        sky.tareas.join()
         sky.mente.apagar()
         return
     if not a.archivo:
