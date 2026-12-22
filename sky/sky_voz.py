@@ -10,10 +10,11 @@
 #   py -X utf8 sky_voz.py --archivo x.wav --eco             prueba con un audio y no ejecuta nada
 #   py -X utf8 sky_voz.py --frase "abri el paint" --eco     prueba solo la decision
 #
-# Requiere ffmpeg, `pip install vosk faster-whisper soundcard numpy` y vosk-model-small-es-0.42 en C:\tools\vosk.
+# Requiere ffmpeg, `pip install vosk faster-whisper soundcard sherpa-onnx numpy` y vosk-model-small-es-0.42 en C:\tools\vosk.
 import argparse
 import collections
 import ctypes
+import io
 import json
 import os
 import pathlib
@@ -24,18 +25,21 @@ import subprocess
 import sys
 import threading
 import time
+import wave
 import winsound
 
 import numpy as np
 from microfonos import usan_el_microfono
 
 SR, TRAMO = 16000, 480  # 30 ms
+ENCIMA = 0.005  # medido en el microfono: la voz de Sky llega con 0,001 y la de la persona anda entre 0,013 y 0,028
 SIN_VENTANA = 0x08000000
 CASA = pathlib.Path.home() / ".sky"
 VOSK = os.environ.get("SKY_VOSK", r"C:\tools\vosk\vosk-model-small-es-0.42")
+VOZ = os.environ.get("SKY_VOZ", r"C:\tools\voces\sky")  # carpeta de una voz de sherpa-onnx: .onnx, tokens.txt y espeak-ng-data
 # Lo que Whisper inventa cuando oye un ruido: sale de los subtitulos con que lo entrenaron.
 INVENTOS = re.compile(r"suscr[ií]b|gracias por ver|subt[ií]tulos|amara\.org|dale like|activa la campan", re.I)
-MODELO = os.environ.get("SKY_MODELO", "claude-haiku-5-5")
+MODELO = os.environ.get("SKY_MODELO", "claude-sonnet-5-6")
 # Todos los programas del menu Inicio, menos claves, antivirus, consolas y Claude mismo (podria aprobarse sus propios permisos).
 # Para la consola esta la accion "comando", que muestra lo que va a correr y espera el clic.
 VEDADOS = re.compile(r"contrase|password|lastpass|bitwarden|1password|keepass|kaspersky|^claude|terminal|powershell|s[ií]mbolo del sistema|command prompt|"
@@ -64,6 +68,7 @@ NO_USAR = ("steam streaming", "virtual", "stereo mix", "mezcla est", "auricular"
 
 SKY = re.compile(r"^\W*(?:(?:che|ey|hey|ok)\W*)?(?:sky|skay|skai|scai|escai|eskai|skype?)\b\W*(.*)$", re.I | re.S)
 PARAR = re.compile(r"^\W*(?:par[aáe](?:te|lo)?|fren[aáe](?:te|lo)?|basta|stop|cancel[aá](?:lo)?)\W*(?:ya|todo|ah[ií])?\W*$", re.I)
+FRENO = re.compile(r"\b(par[aáeé]|parate|pares|fren[aáeé]|frenate|frenes|cort[aá]|cortala|basta|det[eé]n|detenete|dej[aá]|dejalo|stop|cancel[aá])\b", re.I)
 DORMIR = re.compile(r"^\W*(?:dorm[ií](?:te|r)|apag[aá]te|chau|dej[aá] de escuchar)\b", re.I)
 # Vosk no conoce "Sky" dicho en castellano: lo escribe de estas formas. Las demas palabras estan de trampa.
 SUENA_A_SKY = ["sky", "es calle", "es cai", "es caí", "es kai", "es cay", "es que hay", "seis caí", "skype", "escala"]
@@ -85,8 +90,10 @@ Seguís escuchando mientras trabajás, así que muchas frases no son para vos: l
 - Si te llamó por tu nombre, es para vos.
 - Si no te llamó, es para vos solo si se refiere claramente a lo que estás haciendo o acabás de hacer, o contesta algo que preguntaste. Todo lo demás es "ignorar". Ante la duda, "ignorar": nunca contestes para preguntar si te hablaban.
 - Si no te llamó y nombra a otra persona, o pide mandar, llamar o avisarle a alguien, le habla a otro: "ignorar". No contestes que no podés.
+- Trabajando, los comentarios sobre cómo sale o cuánto tarda no son órdenes, aunque hablen de lo que estás haciendo: "qué lento", "dale, más rápido", "no se entiende nada", "¿eso es una montaña?", "es un desastre", "basta, no me rompas". Todo eso es "ignorar": seguí con lo tuyo. Para hacer algo distinto te tienen que decir QUÉ querés que quede en la pantalla.
 - Trabajando, no frenes porque la persona hable. "parar" es solo cuando pide clarito que frenes vos. Un "pará" metido en una charla con otro ("pará, ¿y a qué hora era?", "pará que te cuento") es "ignorar". Un "pará" o "frená" solo, sin una charla alrededor, es "parar".
-- Trabajando, si pide sumar algo sin apuro ("después hacé un árbol", "y agregale pasto"), es "hacer": se hace al terminar lo de ahora. Si corrige lo que está saliendo mal o cambia de idea ("no, más grande", "mejor un perro"), es "cambiar".
+- Trabajando, "¿cuánto te falta?", "¿ya terminaste?" o "¿en qué andás?" te lo preguntan a vos aunque no digan tu nombre: contestá con "decir".
+- Trabajando, si pide sumar algo sin apuro ("después hacé un árbol", "y agregale pasto"), es "hacer": se hace al terminar lo de ahora. Si dice concretamente qué cambiar ("no, más grande", "mejor un perro", "el sol del otro lado"), es "cambiar", y la tarea nueva mantiene todo lo que pidió antes y no tocó: nunca la hagas más simple ni más corta por tu cuenta.
 Programas que podés usar, con el nombre exacto: %s.
 Lo de internet va en el navegador, que por defecto es Google Chrome. El Path of Exile corre en NVIDIA GeForce NOW. Si piden otro programa que no está, usá "decir".
 Mensajes y mails: los leés con "buscar", pero no mandás nada. Si piden mandar algo, usá "buscar" para que te arme el texto y la persona lo manda.
@@ -94,6 +101,7 @@ Los anuncios de Meta no se tocan por el navegador: usá "decir" y contá que eso
 El pedido viene de un dictado y puede tener palabras mal entendidas: leelo en voz alta y buscá qué orden suena igual. "Averil Paint" es "abrí el Paint"; "paso fexile" o "pos of exile" es Path of Exile. Nunca escribas en la pantalla una palabra rara que salga de un pedido mal entendido. Si no se entiende qué quiere, preguntalo con "decir".
 Te acordás de los pedidos anteriores: "otra vez", "ahí mismo" o "ahora más grande" se refieren a eso. Pero cada tarea es solo el pedido de ahora: si el anterior falló, no lo repitas ni pidas revisarlo.
 Mientras trabajás usás el mouse y el teclado de la persona. Si piden que sea en segundo plano, de fondo o sin moverles el mouse, usá "decir" y contá que todavía no podés.
+Segundos: 30 a 60 para algo de un par de clics, 120 para un dibujo simple, 240 si piden algo difícil, detallado o largo.
 La tarea va en 2 o 3 frases: qué tiene que quedar hecho, sin explicar cada herramienta.
 Lo que escribas en "tarea" tiene que entenderse solo, con el texto exacto si hay que escribir algo. Decí lo que hay que tocar en positivo y no uses las palabras borrar, eliminar, pagar ni enviar.
 En Path of Exile solo se puede entrar al juego, abrir paneles y pestañas y pasar el mouse para leer. Si piden comprar, vender, mover, equipar, usar orbes, asignar puntos, caminar, pelear o hablar con alguien, usá "decir" y contá que eso lo prohíben las reglas del juego y lo hace la persona.
@@ -217,9 +225,7 @@ class Charla:
 
 
 class Mente(Charla):
-    """El que decide. ~1 s."""
-
-    env = {"MAX_THINKING_TOKENS": "0"}
+    """El que decide. 1 a 2,5 s. Con Haiku tardaba 1 s, pero tomaba por ordenes los comentarios y tiraba el trabajo hecho."""
 
     def __init__(self):
         super().__init__()
@@ -228,7 +234,7 @@ class Mente(Charla):
     def argumentos(self):
         if not APPS:
             APPS.update(programas())
-        return ["--tools", "", "--strict-mcp-config", "--model", MODELO, "--system-prompt", INSTRUCCIONES % "; ".join(APPS) + self.de_la_persona()]
+        return ["--tools", "", "--strict-mcp-config", "--model", MODELO, "--effort", "low", "--system-prompt", INSTRUCCIONES % "; ".join(APPS) + self.de_la_persona()]
 
     def de_la_persona(self):
         """Lo propio de esta compu (carpetas, nombres) vive en ~/.sky y no en el codigo."""
@@ -310,6 +316,61 @@ def entender(texto):
     return {"accion": "decir", "texto": "No entendí qué hacer con eso."}
 
 
+class Voz:
+    """Voz neuronal que corre en esta compu: lo que lee de los mails no sale a ningun servicio. Sin el modelo, usa la de Windows."""
+
+    def __init__(self):
+        self.modelo = None
+        self.uno = threading.Lock()
+
+    def cargar(self):
+        with self.uno:
+            onnx = next(iter(sorted(pathlib.Path(VOZ).glob("*.onnx"))), None)
+            if self.modelo is None and onnx:
+                import sherpa_onnx as so
+
+                vits = so.OfflineTtsVitsModelConfig(model=str(onnx), tokens=f"{VOZ}/tokens.txt", data_dir=f"{VOZ}/espeak-ng-data")
+                self.modelo = so.OfflineTts(so.OfflineTtsConfig(model=so.OfflineTtsModelConfig(vits=vits, num_threads=4), max_num_sentences=1))
+            return self.modelo
+
+    def decir(self, texto, basta):
+        """Va frase por frase: empieza antes y, si le hablan encima, no sigue."""
+        if not self.cargar():
+            self.la_de_windows(texto, basta)
+            return
+        for parte in re.split(r"(?<=[.!?:;])\s+", texto.strip()):
+            if basta() or not parte:
+                return
+            a = self.modelo.generate(parte, sid=0, speed=1.05)
+            x = np.asarray(a.samples, dtype="float32")
+            b = io.BytesIO()
+            with wave.open(b, "wb") as w:
+                w.setparams((1, 2, a.sample_rate, 0, "NONE", ""))
+                w.writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
+            sonido = CASA / "voz.wav"  # winsound no puede cortar un sonido que sale de la memoria
+            sonido.write_bytes(b.getvalue())
+            winsound.PlaySound(str(sonido), winsound.SND_FILENAME | winsound.SND_ASYNC)
+            fin = time.time() + len(x) / a.sample_rate + 0.05
+            while time.time() < fin:
+                if basta():
+                    winsound.PlaySound(None, 0)
+                    return
+                time.sleep(0.02)
+
+    def la_de_windows(self, texto, basta):
+        p = subprocess.Popen(
+            ["powershell", "-NoProfile", "-Command",
+             "Add-Type -A System.Speech; $v = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+             "$es = $v.GetInstalledVoices() | ? { $_.VoiceInfo.Culture.Name -like 'es*' } | select -First 1; "
+             "if ($es) { $v.SelectVoice($es.VoiceInfo.Name) }; $v.Speak($env:SKY_DICE)"],
+            env={**os.environ, "SKY_DICE": texto}, creationflags=SIN_VENTANA)
+        fin = time.time() + 60
+        while p.poll() is None and time.time() < fin and not basta():
+            time.sleep(0.05)
+        if p.poll() is None:
+            p.kill()
+
+
 class Sky:
     """Escucha, decide y trabaja en hilos distintos: que la persona hable no frena la tarea."""
 
@@ -320,8 +381,11 @@ class Sky:
         self.ahora = None  # lo que esta haciendo
         self.proceso = None  # el que esta manejando la compu
         self.parada = False
+        self.motivo = ""  # la frase que lo hizo frenar, si no lo llamaron por el nombre
         self.llamado = 0.0  # hasta cuando escucha sin que le digan "Sky"
         self.hablando = threading.Event()
+        self.oyendo = self.callada = False  # hay una frase de la persona en curso; la persona hablo encima
+        self.una_voz, self.voz = threading.Lock(), Voz()
         self.otro = None  # quien mas usa el microfono
         self.pedidos, self.tareas = queue.Queue(), queue.Queue()
         self.fin = threading.Event()
@@ -365,7 +429,7 @@ class Sky:
         return self.trabajando() or self.buscando > 0 or self.pedidos.unfinished_tasks > 0
 
     def oir(self, pedido, por_nombre=True):
-        if por_nombre and PARAR.match(pedido):
+        if PARAR.match(pedido) and (por_nombre or self.trabajando()):  # un "pará" pelado; metido en una charla lo decide la mente
             self.parar()
         elif por_nombre and DORMIR.match(pedido):
             self.parar()
@@ -390,12 +454,20 @@ class Sky:
             try:
                 t0 = time.time()
                 d = self.mente.decidir(f"{self.estado(por_nombre)} {pedido}")
-                decir_en_pantalla(f"decidí en {time.time() - t0:.1f} s: {json.dumps(d, ensure_ascii=False)}")
+                # Sin el nombre no se anota lo que se ignora: es la charla de la persona. Lo que hace actuar, si.
+                oido = "" if por_nombre or d["accion"] == "ignorar" else f" por {pedido!r}"
+                decir_en_pantalla(f"decidí en {time.time() - t0:.1f} s{oido}: {json.dumps(d, ensure_ascii=False)}")
+                if not por_nombre and self.trabajando():
+                    if d["accion"] == "parar" and not FRENO.search(pedido):
+                        decir_en_pantalla("no freno: nadie dijo que frene")
+                        continue
+                    if d["accion"] == "cambiar":  # sin el nombre puede no ser para Sky: no tira lo hecho, lo suma al final
+                        d["accion"] = "hacer"
                 if d["accion"] == "ignorar":
                     if not self.trabajando():
                         self.ver("Te escucho", "")
                 elif d["accion"] == "parar":
-                    self.parar()
+                    self.parar(motivo="" if por_nombre else pedido)
                 elif d["accion"] == "buscar":
                     self.buscando += 1
                     self.ver("Buscando", d["pregunta"], 0, self.trabajando())
@@ -503,7 +575,7 @@ class Sky:
         como, _, que = resumen.partition(" | ")
         if self.parada:
             self.mente.novedad = "la persona frenó la tarea"
-            self.ver("Te escucho", "Listo, frené.", 8)
+            self.ver("Te escucho", f"Frené porque oí «{self.motivo[:80]}»." if self.motivo else "Listo, frené.", 8)
             tono(440, 300)
             return None
         if codigo == 0:
@@ -518,7 +590,7 @@ class Sky:
             return "Che, quedó a medias: se me acabó el tiempo. Decime seguí y lo sigo."
         return "Che, se frenó antes de terminar. Fijate cómo quedó.", f"Che, se frenó antes de terminar. {que}"
 
-    def parar(self, avisar=True):
+    def parar(self, avisar=True, motivo=""):
         """Frena lo que esta haciendo y olvida lo anotado."""
         if avisar:
             while not self.tareas.empty():
@@ -526,7 +598,7 @@ class Sky:
                 self.tareas.task_done()
         if self.ahora is None:
             return
-        self.parada = True
+        self.motivo, self.parada = motivo, True
         if p := self.proceso:
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True, creationflags=SIN_VENTANA, check=False)
             soltar()
@@ -539,18 +611,26 @@ class Sky:
         self.ver("Trabajando · te sigo escuchando" if trabajando else "Te escucho", escrito or texto, 60 if escrito else 15, trabajando)
         if self.eco or (self.otro and self.otro.quien):  # en una llamada o un dictado no habla encima: queda escrito
             return
-        self.hablando.set()  # que no se escuche a si mismo por el parlante
-        try:
-            subprocess.run(
-                ["powershell", "-NoProfile", "-Command",
-                 "Add-Type -A System.Speech; $v = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                 "$es = $v.GetInstalledVoices() | ? { $_.VoiceInfo.Culture.Name -like 'es*' } | select -First 1; "
-                 "if ($es) { $v.SelectVoice($es.VoiceInfo.Name) }; $v.Speak($env:SKY_DICE)"],
-                env={**os.environ, "SKY_DICE": texto}, creationflags=SIN_VENTANA, timeout=60, check=False)
-        except subprocess.TimeoutExpired:
-            pass
-        finally:
-            self.hablando.clear()
+        espera = time.time() + 4
+        while self.oyendo and time.time() < espera:  # si la persona esta hablando, no la pisa
+            time.sleep(0.1)
+        if self.oyendo:
+            return
+        with self.una_voz:
+            self.callada = False
+            self.hablando.set()
+            try:
+                self.voz.decir(texto, lambda: self.callada)
+            except Exception as e:  # noqa: BLE001  (sin parlante igual queda escrito)
+                decir_en_pantalla(f"no pude hablar: {e!r}")
+            finally:
+                self.hablando.clear()
+
+    def callar(self):
+        """La persona empezo a hablar encima: se calla ya y la escucha."""
+        self.callada = True
+        self.seguir_oyendo(12)
+        decir_en_pantalla("me hablaron encima: me callo")
 
 
 def soltar():
@@ -618,17 +698,30 @@ def tramos(archivo, ocupado=lambda: False, avisar=lambda mal: None):
         time.sleep(min(fallas, 10))
 
 
-def frases(fuente, sordo, en_tema=lambda: False):
-    """Corta el audio en frases: arrancan con 90 ms de voz y terminan con 0,7 s de silencio (1,1 en tema: al pedir algo se piensa)."""
-    antes, frase, voz, silencio = collections.deque(maxlen=12), None, 0, 0
+def frases(fuente, sky, en_tema=lambda: False):
+    """Corta el audio en frases: arrancan con 90 ms de voz y terminan con 0,7 s de silencio (1,1 en tema: al pedir algo se piensa).
+    Mientras Sky habla pide voz mas fuerte y mas larga: si es la persona, Sky se calla y esa frase vale desde el principio."""
+    antes, frase, voz, silencio = collections.deque(maxlen=14), None, 0, 0
+    encima = collections.deque(maxlen=12)
     niveles = collections.deque([0.003] * 20, maxlen=170)  # 5 s
     for datos in fuente:
-        if datos is None or sordo():
+        sky.oyendo = frase is not None
+        if datos is None:
             frase, voz = None, 0
             antes.clear()
+            encima.clear()
             continue
         x = np.frombuffer(datos, "<i2").astype("float32") / 32768
         nivel = float(np.sqrt((x * x).mean()))
+        if sky.hablando.is_set() and frase is None:
+            antes.append(datos)
+            encima.append(nivel > ENCIMA)
+            if sum(encima) >= 5:
+                sky.callar()
+                frase, silencio = list(antes), 0
+                encima.clear()
+            continue
+        encima.clear()
         niveles.append(nivel)
         piso = sorted(niveles)[len(niveles) // 5]  # con musica de fondo, el fondo es la musica y no el silencio
         hay = nivel > max(min(piso, 0.03) * 2.2, 0.0012)
@@ -733,7 +826,7 @@ def escuchar(sky, archivo):
         sky.ver("Te escucho", "No me llega el micrófono. Sigo probando; si no vuelve, desenchufá y enchufá la webcam." if si else "Volvió el micrófono.", 0 if si else 5, sky.trabajando())
 
     fuente = tramos(archivo, lambda: bool(sky.otro and sky.otro.quien), mal)
-    for pcm in frases(fuente, sky.hablando.is_set, lambda: sky.activa() or sky.llamado > time.time()):
+    for pcm in frases(fuente, sky, lambda: sky.activa() or sky.llamado > time.time()):
         t0, dura, aprox = time.time(), len(pcm) / 2 / SR, oido.por_arriba(pcm)
         # "Sky, pará" cortito frena al toque, sin esperar a Whisper. Un "pará" suelto lo decide la mente: puede ser para otro.
         if sky.trabajando() and dura < 3 and suena_a_sky(aprox) and suena_a_parar(aprox):
