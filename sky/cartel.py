@@ -46,6 +46,12 @@ class Cartel:
         self.estado = tk.Label(arriba, text="Preparándome…", bg=FONDO, fg=TENUE, font=(FUENTE, 9))
         self.estado.pack(side="left", padx=(int(8 * k), 0))
         self.cuerpo = tk.Label(marco, bg=FONDO, fg=LETRA, font=(FUENTE, 11), justify="left", anchor="w", wraplength=int(340 * k))
+        self.botones = tk.Frame(marco, bg=FONDO)
+        self.contesta = None
+        for texto, vale, color in (("Correr", True, CELESTE), ("No", False, TENUE)):
+            b = tk.Label(self.botones, text=texto, bg=color, fg=FONDO, font=(FUENTE, 10, "bold"), padx=int(14 * k), pady=int(3 * k), cursor="hand2")
+            b.pack(side="left", padx=(0, int(8 * k)))
+            b.bind("<ButtonRelease-1>", lambda _, vale=vale: self.contestar(vale))
         self.partes = [self.raiz, marco, arriba, *arriba.winfo_children(), self.cuerpo]
         for parte in self.partes:
             if parte is not cruz:
@@ -135,6 +141,17 @@ class Cartel:
         """texto None deja el que esta; segundos > 0 lo borra despues de ese rato."""
         self.pedidos.put((estado, texto, segundos, trabajando))
 
+    def preguntar(self, estado, texto, contesta):
+        """Muestra el texto con Correr y No, y llama a contesta(True o False) con el clic."""
+        self.pedidos.put((estado, texto, 0, contesta))
+
+    def contestar(self, vale):
+        contesta, self.contesta = self.contesta, None
+        self.botones.pack_forget()
+        self.poner("")
+        if contesta:
+            contesta(vale)
+
     def cerrar(self):
         self.pedidos.put(None)
 
@@ -153,8 +170,14 @@ class Cartel:
                 self.raiz.destroy()
                 return
             estado, texto, segundos, trabajando = pedido
+            pregunta = trabajando if callable(trabajando) else None
+            if self.contesta and not pregunta:
+                continue  # hay un comando esperando el clic: que otro mensaje no lo cambie por abajo
+            self.estilo(trabajando is True)
             self.estado.config(text=estado)
-            self.estilo(trabajando)
+            if pregunta:
+                self.contesta = pregunta
+                self.botones.pack(side="bottom", anchor="w", pady=(int(8 * self.k), 0))
             if texto is not None:
                 if self.vuelve:
                     self.raiz.after_cancel(self.vuelve)
