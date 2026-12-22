@@ -1,17 +1,126 @@
 # El cartelito de Sky: abajo a la derecha, siempre a la vista mientras el microfono esta abierto. Es un boton:
 # un clic y escucha sin que haya que decir "Sky". Arrastrandolo se mueve, y recuerda el lugar. La cruz lo apaga.
+# Lo que Sky contesta no va ahi: sale escrito sobre la pantalla, en un globo negro que se deja atravesar por los clics.
 # Solo lo toca el hilo principal; los otros piden por `mostrar`.
 import ctypes
 import json
 import pathlib
 import queue
 import tkinter as tk
+from tkinter import font as fuentes
 
 FONDO, ENCIMA, CELESTE, LETRA, TENUE = "#0B1220", "#17263F", "#6CB8FF", "#EEF4FB", "#8494A8"
 FUENTE = "Segoe UI Variable Text"
 NO_ACTIVA, HERRAMIENTA, ATRAVESABLE = 0x08000000, 0x80, 0x20
 
 LUGAR = pathlib.Path.home() / ".sky" / "cartel.json"  # la esquina de abajo a la derecha
+
+
+class Rect(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_long) for n in ("izq", "arriba", "der", "abajo")]
+
+
+class Monitor(ctypes.Structure):
+    _fields_ = [("tam", ctypes.c_ulong), ("entero", Rect), ("libre", Rect), ("cual", ctypes.c_ulong)]
+
+
+class Punto(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+def monitor(x, y):
+    """El rectangulo libre (sin la barra de tareas) del monitor mas cercano a ese punto."""
+    u = ctypes.windll.user32
+    u.MonitorFromPoint.restype = ctypes.c_void_p
+    u.MonitorFromPoint.argtypes = [Punto, ctypes.c_ulong]
+    u.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    info = Monitor(tam=ctypes.sizeof(Monitor))
+    u.GetMonitorInfoW(u.MonitorFromPoint(Punto(x, y), 2), ctypes.byref(info))
+    return info.libre
+
+
+def manija(ventana):
+    """La ventana de Windows que envuelve a una de Tk."""
+    u = ctypes.windll.user32
+    u.GetParent.restype = ctypes.c_void_p
+    u.GetParent.argtypes = [ctypes.c_void_p]
+    u.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+    u.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    u.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+    u.SetWindowDisplayAffinity.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    return u.GetParent(ventana.winfo_id()) or ventana.winfo_id()
+
+
+def esconder_de_capturas(ventana, si):
+    """Mientras Sky trabaja mira la pantalla con capturas: que su propio texto no le tape la app."""
+    ctypes.windll.user32.SetWindowDisplayAffinity(ventana, 0x11 if si else 0)
+
+
+class Globo:
+    """El texto de Sky sobre la pantalla: letra blanca en negro, abajo al medio del monitor del mouse. Se escribe solo y se va solo."""
+
+    def __init__(self, raiz, k):
+        self.raiz, self.k = raiz, k
+        self.v = tk.Toplevel(raiz)
+        self.v.overrideredirect(True)
+        self.v.attributes("-topmost", True, "-alpha", 0)
+        self.v.configure(bg="#000000")
+        self.letra = tk.Label(self.v, bg="#000000", fg="#FFFFFF", justify="left", anchor="nw")
+        self.letra.place(x=0, y=0)
+        self.v.geometry("1x1+0+0")
+        self.v.update_idletasks()
+        self.ventana, self.turno = manija(self.v), None
+        u = ctypes.windll.user32
+        u.SetWindowLongPtrW(self.ventana, -20, u.GetWindowLongPtrW(self.ventana, -20) | NO_ACTIVA | HERRAMIENTA | ATRAVESABLE)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(ctypes.c_void_p(self.ventana), 33, ctypes.byref(ctypes.c_int(2)), 4)  # puntas redondeadas
+
+    def renglones(self, texto, f, ancho):
+        """Los cortes se calculan antes: si no, las palabras saltan de renglon mientras se escriben."""
+        salida = []
+        for parrafo in texto.split("\n"):
+            renglon = ""
+            for palabra in parrafo.split(" "):
+                while f.measure(palabra) > ancho:  # una ruta larga, sin espacios
+                    n = next(n for n in range(len(palabra), 0, -1) if f.measure(palabra[:n]) <= ancho)
+                    salida.append(palabra[:n])
+                    palabra = palabra[n:]
+                if renglon and f.measure(f"{renglon} {palabra}") > ancho:
+                    salida.append(renglon)
+                    renglon = palabra
+                else:
+                    renglon = f"{renglon} {palabra}" if renglon else palabra
+            salida.append(renglon)
+        return "\n".join(salida)
+
+    def escribir(self, texto, segundos=0):
+        if self.turno:
+            self.raiz.after_cancel(self.turno)
+        r = monitor(*self.raiz.winfo_pointerxy())
+        largo = len(texto)
+        f = fuentes.Font(family=FUENTE, size=22 if largo < 100 else 16 if largo < 320 else 12, weight="bold" if largo < 100 else "normal")
+        m = int(18 * self.k)
+        texto = self.renglones(texto, f, min(int(820 * self.k), r.der - r.izq - 6 * m))
+        ancho = max(f.measure(x) for x in texto.split("\n")) + 2 * m
+        alto = f.metrics("linespace") * (texto.count("\n") + 1) + int(1.4 * m)
+        self.letra.config(font=f, text="")
+        self.letra.place(x=m, y=int(0.7 * m))
+        self.v.geometry(f"{ancho}x{alto}+{(r.izq + r.der - ancho) // 2}+{r.abajo - alto - int(56 * self.k)}")
+        self.v.attributes("-alpha", 0.92)
+        self.v.lift()
+        self.queda = int(1000 * (segundos or min(45, 4 + largo / 13)))  # se lee a unas 13 letras por segundo
+        self.paso(texto, 0)
+
+    def paso(self, texto, n):
+        n += 1 + len(texto) // 60  # nunca tarda mas de 1,5 segundos en escribirse
+        self.letra.config(text=texto[:n])
+        self.turno = self.raiz.after(20, self.paso, texto, n) if n < len(texto) else self.raiz.after(self.queda, self.irse, 0.92)
+
+    def irse(self, alfa=0.0):
+        if self.turno:
+            self.raiz.after_cancel(self.turno)
+        alfa -= 0.12
+        self.v.attributes("-alpha", max(0, alfa))
+        self.turno = self.raiz.after(25, self.irse, alfa) if alfa > 0 else None
 
 
 class Cartel:
@@ -23,7 +132,6 @@ class Cartel:
             self.esquina = tuple(int(n) for n in json.loads(LUGAR.read_text()))[:2]
         except (OSError, ValueError, TypeError):
             self.esquina = None
-        self.vuelve = None  # el turno en que un mensaje se borra y queda solo el estado
         u = ctypes.windll.user32
         u.GetForegroundWindow.restype = ctypes.c_void_p
         u.SetForegroundWindow.argtypes = [ctypes.c_void_p]
@@ -63,12 +171,8 @@ class Cartel:
         self.raiz.bind("<Enter>", lambda _: self.pintar(ENCIMA))
         self.raiz.bind("<Leave>", lambda _: self.pintar(FONDO))
         self.raiz.update_idletasks()
-        u.GetParent.restype = ctypes.c_void_p
-        u.GetParent.argtypes = [ctypes.c_void_p]
-        u.GetWindowLongPtrW.restype = ctypes.c_ssize_t
-        u.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        u.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
-        self.ventana = u.GetParent(self.raiz.winfo_id()) or self.raiz.winfo_id()
+        self.ventana = manija(self.raiz)
+        self.globo = Globo(self.raiz, k)
         self.estilo(False)
         self.raiz.deiconify()
         self.ubicar()
@@ -87,6 +191,8 @@ class Cartel:
         u = ctypes.windll.user32
         e = u.GetWindowLongPtrW(self.ventana, -20) | NO_ACTIVA | HERRAMIENTA
         u.SetWindowLongPtrW(self.ventana, -20, e | ATRAVESABLE if atravesable else e & ~ATRAVESABLE)
+        for v in (self.ventana, self.globo.ventana):
+            esconder_de_capturas(v, atravesable)
 
     def agarrar(self, e):
         self.agarrado, self.movido = (e.x_root - self.raiz.winfo_x(), e.y_root - self.raiz.winfo_y()), False
@@ -112,38 +218,21 @@ class Cartel:
 
     def ubicar(self):
         """Crece hacia arriba y a la izquierda desde su esquina, sin salirse del monitor donde esta."""
-
-        class Rect(ctypes.Structure):
-            _fields_ = [(n, ctypes.c_long) for n in ("izq", "arriba", "der", "abajo")]
-
-        class Monitor(ctypes.Structure):
-            _fields_ = [("tam", ctypes.c_ulong), ("entero", Rect), ("libre", Rect), ("cual", ctypes.c_ulong)]
-
-        class Punto(ctypes.Structure):
-            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
-
-        u = ctypes.windll.user32
-        u.MonitorFromPoint.restype = ctypes.c_void_p
-        u.MonitorFromPoint.argtypes = [Punto, ctypes.c_ulong]
-        u.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         self.raiz.update_idletasks()
         ancho, alto, m = self.raiz.winfo_reqwidth(), self.raiz.winfo_reqheight(), int(16 * self.k)
-        info = Monitor(tam=ctypes.sizeof(Monitor))
         # el mas cercano (2) a donde lo dejaron, por si desenchufaron ese monitor; sin lugar guardado, el principal
-        p = Punto(self.esquina[0] - ancho // 2, self.esquina[1] - alto // 2) if self.esquina else Punto(0, 0)
-        u.GetMonitorInfoW(u.MonitorFromPoint(p, 2), ctypes.byref(info))
-        r = info.libre
+        r = monitor(self.esquina[0] - ancho // 2, self.esquina[1] - alto // 2) if self.esquina else monitor(0, 0)
         x, y = self.esquina or (r.der - m, r.abajo - m)
         x, y = max(r.izq, min(x, r.der) - ancho), max(r.arriba, min(y, r.abajo) - alto)
-        self.raiz.geometry(f"{x:+d}{y:+d}" if x >= 0 and y >= 0 else f"+{x}+{y}")
+        self.raiz.geometry(f"+{x}+{y}")
 
-    def mostrar(self, estado, texto=None, segundos=0, trabajando=False):
-        """texto None deja el que esta; segundos > 0 lo borra despues de ese rato."""
-        self.pedidos.put((estado, texto, segundos, trabajando))
+    def mostrar(self, estado, texto=None, trabajando=False, segundos=0):
+        """El estado va en el cartelito y el texto, si hay, sobre la pantalla. Sin `segundos` queda lo que se tarda en leerlo."""
+        self.pedidos.put((estado, texto, trabajando, segundos))
 
     def preguntar(self, estado, texto, contesta):
         """Muestra el texto con Correr y No, y llama a contesta(True o False) con el clic."""
-        self.pedidos.put((estado, texto, 0, contesta))
+        self.pedidos.put((estado, texto, contesta, 0))
 
     def contestar(self, vale):
         contesta, self.contesta = self.contesta, None
@@ -169,19 +258,18 @@ class Cartel:
             if pedido is None:
                 self.raiz.destroy()
                 return
-            estado, texto, segundos, trabajando = pedido
+            estado, texto, trabajando, segundos = pedido
             pregunta = trabajando if callable(trabajando) else None
+            if texto and not pregunta:
+                self.globo.escribir(texto, segundos)
             if self.contesta and not pregunta:
                 continue  # hay un comando esperando el clic: que otro mensaje no lo cambie por abajo
             self.estilo(trabajando is True)
             self.estado.config(text=estado)
             if pregunta:
+                self.globo.irse()
                 self.contesta = pregunta
                 self.botones.pack(side="bottom", anchor="w", pady=(int(8 * self.k), 0))
-            if texto is not None:
-                if self.vuelve:
-                    self.raiz.after_cancel(self.vuelve)
-                self.vuelve = self.raiz.after(int(segundos * 1000), lambda: self.poner("")) if segundos else None
                 self.poner(texto)
             else:
                 self.ubicar()
