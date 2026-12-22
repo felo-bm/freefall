@@ -28,15 +28,15 @@ class Punto(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 
-def monitor(x, y):
-    """El rectangulo libre (sin la barra de tareas) del monitor mas cercano a ese punto."""
+def monitor(x, y, entero=False):
+    """El rectangulo del monitor mas cercano a ese punto, sin la barra de tareas salvo que se pida entero."""
     u = ctypes.windll.user32
     u.MonitorFromPoint.restype = ctypes.c_void_p
     u.MonitorFromPoint.argtypes = [Punto, ctypes.c_ulong]
     u.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     info = Monitor(tam=ctypes.sizeof(Monitor))
     u.GetMonitorInfoW(u.MonitorFromPoint(Punto(x, y), 2), ctypes.byref(info))
-    return info.libre
+    return info.entero if entero else info.libre
 
 
 def manija(ventana):
@@ -92,7 +92,7 @@ class Globo:
             salida.append(renglon)
         return "\n".join(salida)
 
-    def escribir(self, texto, segundos=0):
+    def escribir(self, texto, segundos=0, marcas=()):
         if self.turno:
             self.raiz.after_cancel(self.turno)
         r = monitor(*self.raiz.winfo_pointerxy())
@@ -104,7 +104,11 @@ class Globo:
         alto = f.metrics("linespace") * (texto.count("\n") + 1) + int(1.4 * m)
         self.letra.config(font=f, text="")
         self.letra.place(x=m, y=int(0.7 * m))
-        self.v.geometry(f"{ancho}x{alto}+{(r.izq + r.der - ancho) // 2}+{r.abajo - alto - int(56 * self.k)}")
+        x, y = (r.izq + r.der - ancho) // 2, r.abajo - alto - int(56 * self.k)
+        aire = int(50 * self.k)  # el aro y su nombre
+        if any(x1 - aire < x + ancho and x2 + aire > x and y1 - aire < y + alto and y2 + aire > y for (x1, y1, x2, y2), _ in marcas):
+            y = r.arriba + int(56 * self.k)  # que no tape lo que esta mostrando
+        self.v.geometry(f"{ancho}x{alto}+{x}+{y}")
         self.v.attributes("-alpha", 0.92)
         self.v.lift()
         self.queda = int(1000 * (segundos or min(45, 4 + largo / 13)))  # se lee a unas 13 letras por segundo
@@ -121,6 +125,68 @@ class Globo:
         alfa -= 0.12
         self.v.attributes("-alpha", max(0, alfa))
         self.turno = self.raiz.after(25, self.irse, alfa) if alfa > 0 else None
+
+
+class Marcas:
+    """Lo que Sky marca sobre la pantalla: un aro alrededor de donde hay que tocar, con su nombre. Los clics lo atraviesan."""
+
+    NADA, COLOR = "#010203", "#FF6B35"  # NADA es el color que Windows vuelve transparente
+
+    def __init__(self, raiz, k):
+        self.raiz, self.k = raiz, k
+        self.v = tk.Toplevel(raiz)
+        self.v.overrideredirect(True)
+        self.v.attributes("-topmost", True, "-alpha", 0, "-transparentcolor", self.NADA)
+        self.lienzo = tk.Canvas(self.v, bg=self.NADA, highlightthickness=0)
+        self.lienzo.pack(fill="both", expand=True)
+        self.v.geometry("1x1+0+0")
+        self.v.update_idletasks()
+        self.ventana, self.turno = manija(self.v), None
+        u = ctypes.windll.user32
+        u.SetWindowLongPtrW(self.ventana, -20, u.GetWindowLongPtrW(self.ventana, -20) | NO_ACTIVA | HERRAMIENTA | ATRAVESABLE)
+
+    def borrar(self):
+        if self.turno:
+            self.raiz.after_cancel(self.turno)
+            self.turno = None
+        self.lienzo.delete("all")
+        self.v.attributes("-alpha", 0)
+
+    def dibujar(self, marcas):
+        self.borrar()
+        if not marcas:
+            return
+        k, c = self.k, self.lienzo
+        x1, y1, x2, y2 = marcas[0][0]
+        r = monitor((x1 + x2) // 2, (y1 + y2) // 2, entero=True)
+        ancho, alto = r.der - r.izq, r.abajo - r.arriba
+        self.v.geometry(f"{ancho}x{alto}+{r.izq}+{r.arriba}")
+        f = fuentes.Font(family=FUENTE, size=12, weight="bold")
+        for (x1, y1, x2, y2), que in marcas:
+            aire = int(8 * k)
+            x1, y1, x2, y2 = x1 - r.izq - aire, y1 - r.arriba - aire, x2 - r.izq + aire, y2 - r.arriba + aire
+            for grosor, color in ((int(8 * k), "#000000"), (int(4 * k), self.COLOR)):  # borde negro: se ve sobre cualquier fondo
+                self.aro(x1, y1, x2, y2, grosor, color)
+            if que:
+                w, h = f.measure(que) + int(16 * k), f.metrics("linespace") + int(8 * k)
+                x = max(4, min((x1 + x2 - w) // 2, ancho - w - 4))
+                y = y1 - h - int(8 * k) if y1 - h - int(8 * k) > 4 else min(y2 + int(8 * k), alto - h - 4)
+                c.create_rectangle(x, y, x + w, y + h, fill="#000000", outline=self.COLOR, width=max(1, int(k)))
+                c.create_text(x + w // 2, y + h // 2, text=que, fill="#FFFFFF", font=f)
+        self.v.attributes("-alpha", 1)
+        self.v.lift()
+        self.latir(0)
+
+    def aro(self, x1, y1, x2, y2, grosor, color):
+        """Redondo si es casi cuadrado; si es ancho, un rectangulo de puntas redondas."""
+        g = min((y2 - y1) / 2, (x2 - x1) / 2, 26 * self.k)
+        puntos = [x1 + g, y1, x2 - g, y1, x2, y1, x2, y1 + g, x2, y2 - g, x2, y2, x2 - g, y2, x1 + g, y2, x1, y2, x1, y2 - g, x1, y1 + g, x1, y1]
+        dobles = [n for i in range(0, 24, 2) for n in (puntos[i:i + 2] * (1 if i % 6 == 4 else 2))]
+        self.lienzo.create_polygon(dobles, smooth=True, fill="", outline=color, width=grosor, tags="color" if color == self.COLOR else "borde")
+
+    def latir(self, n):
+        self.lienzo.itemconfig("color", width=int((4 + 2 * (n % 2)) * self.k))
+        self.turno = self.raiz.after(450, self.latir, n + 1)
 
 
 class Cartel:
@@ -172,7 +238,7 @@ class Cartel:
         self.raiz.bind("<Leave>", lambda _: self.pintar(FONDO))
         self.raiz.update_idletasks()
         self.ventana = manija(self.raiz)
-        self.globo = Globo(self.raiz, k)
+        self.globo, self.marcas = Globo(self.raiz, k), Marcas(self.raiz, k)
         self.estilo(False)
         self.raiz.deiconify()
         self.ubicar()
@@ -234,6 +300,15 @@ class Cartel:
         """Muestra el texto con Correr y No, y llama a contesta(True o False) con el clic."""
         self.pedidos.put((estado, texto, contesta, 0))
 
+    def marcar(self, texto, marcas, segundos=0):
+        """Dibuja las marcas y escribe el texto. Sin marcas, borra las que haya."""
+        self.pedidos.put(("Mostrando · te escucho", texto, tuple(marcas), segundos))
+
+    def sin_mi(self, si):
+        """Para sacar una foto de la pantalla sin lo que dibuja Sky."""
+        for v in (self.ventana, self.globo.ventana, self.marcas.ventana):
+            esconder_de_capturas(v, si)
+
     def contestar(self, vale):
         contesta, self.contesta = self.contesta, None
         self.botones.pack_forget()
@@ -260,8 +335,11 @@ class Cartel:
                 return
             estado, texto, trabajando, segundos = pedido
             pregunta = trabajando if callable(trabajando) else None
+            marcas = trabajando if isinstance(trabajando, tuple) else ()
+            if isinstance(trabajando, tuple):
+                self.marcas.dibujar(marcas)
             if texto and not pregunta:
-                self.globo.escribir(texto, segundos)
+                self.globo.escribir(texto, segundos, marcas)
             if self.contesta and not pregunta:
                 continue  # hay un comando esperando el clic: que otro mensaje no lo cambie por abajo
             self.estilo(trabajando is True)

@@ -10,7 +10,7 @@
 #   py -X utf8 sky_voz.py --archivo x.wav --eco             prueba con un audio y no ejecuta nada
 #   py -X utf8 sky_voz.py --frase "abri el paint" --eco     prueba solo la decision
 #
-# Requiere ffmpeg, `pip install vosk faster-whisper soundcard numpy` y vosk-model-small-es-0.42 en C:\tools\vosk.
+# Requiere ffmpeg, `pip install vosk faster-whisper soundcard numpy pillow` y vosk-model-small-es-0.42 en C:\tools\vosk.
 import argparse
 import collections
 import ctypes
@@ -26,6 +26,7 @@ import threading
 import time
 import winsound
 
+import guia
 import numpy as np
 from microfonos import usan_el_microfono
 
@@ -76,13 +77,14 @@ INSTRUCCIONES = """Sos Sky. Una persona te habla por voz y vos decidís qué hac
 Contestá SOLO un JSON en una línea, sin markdown, con una de estas formas:
 {"accion":"buscar","pregunta":"<qué averiguar, que se entienda solo>"} (algo que está en su mail, calendario, WhatsApp o Slack: turnos, reuniones, direcciones, qué dijo alguien. Es mucho más rápido que abrir el programa: usalo siempre que alcance con leer)
 {"accion":"hacer","app":"<nombre del programa>","segundos":<30 a 240>,"tarea":"<qué hacer, en pasos que se vean en pantalla>"} (maneja UN programa con el mouse y el teclado)
+{"accion":"mostrar","pregunta":"<qué quiere encontrar, hacer o saber, que se entienda solo>"} (pregunta dónde está algo, dónde tocar, cómo se hace algo o qué es algo que tiene en la pantalla: "¿dónde cambio el volumen?", "mostrame cómo exporto esto", "¿para qué sirve este botón?". Mirás la ventana que tiene adelante y le marcás el lugar con un círculo; los clics los hace la persona. Si pide que lo hagas vos, es "hacer")
 {"accion":"abrir","app":"<nombre del programa>"} (si solo piden abrirlo o volver a él)
 {"accion":"comando","comando":"<una línea de PowerShell 7>","explica":"<qué hace, en pocas palabras>"} (si piden correr algo en la terminal, o algo de la compu que sale mejor con un comando. La persona lo ve y lo aprueba con un clic. Escribí el más simple que alcance, y si borra o cambia algo, decilo en "explica". Arranca en la carpeta del usuario; toda ruta con espacios va entre comillas simples)
 {"accion":"decir","texto":"<una frase corta en castellano rioplatense>"}
 {"accion":"ignorar"} (no te habla a vos)
 {"accion":"parar"} (quiere que frenes lo que estás haciendo)
 {"accion":"cambiar","app":"<nombre del programa>","segundos":<30 a 240>,"tarea":"<lo que hay que hacer ahora>"} (corrige lo que estás haciendo: se frena y se sigue con esto, sobre lo que ya quedó en pantalla)
-En "buscar", "abrir", "hacer" y "cambiar" sumá "digo":"<qué vas a hacer, en menos de 12 palabras, como se lo dirías a un amigo>". Sale escrito en la pantalla apenas te lo piden. Ej.: "Dale, dibujo un castillo con torres y un río." Si estás trabajando y eso queda para después, decilo: "Dale, al terminar le sumo un árbol."
+En "buscar", "mostrar", "abrir", "hacer" y "cambiar" sumá "digo":"<qué vas a hacer, en menos de 12 palabras, como se lo dirías a un amigo>". Sale escrito en la pantalla apenas te lo piden. Ej.: "Dale, dibujo un castillo con torres y un río." Si estás trabajando y eso queda para después, decilo: "Dale, al terminar le sumo un árbol."
 Cada mensaje empieza con el estado entre corchetes: si estás trabajando y en qué, y si la persona te llamó por tu nombre.
 Seguís escuchando mientras trabajás, así que muchas frases no son para vos: la persona habla con otra gente, por teléfono, o suena un video. Cómo decidir:
 - Si te llamó por tu nombre, es para vos.
@@ -90,10 +92,11 @@ Seguís escuchando mientras trabajás, así que muchas frases no son para vos: l
 - Si no te llamó y nombra a otra persona, o pide mandar, llamar o avisarle a alguien, le habla a otro: "ignorar". No contestes que no podés.
 - Trabajando, los comentarios sobre cómo sale o cuánto tarda no son órdenes, aunque hablen de lo que estás haciendo: "qué lento", "dale, más rápido", "no se entiende nada", "¿eso es una montaña?", "es un desastre", "basta, no me rompas". Todo eso es "ignorar": seguí con lo tuyo. Para hacer algo distinto te tienen que decir QUÉ querés que quede en la pantalla.
 - Trabajando, no frenes porque la persona hable. "parar" es solo cuando pide clarito que frenes vos. Un "pará" metido en una charla con otro ("pará, ¿y a qué hora era?", "pará que te cuento") es "ignorar". Un "pará" o "frená" solo, sin una charla alrededor, es "parar".
+- Si le estás mostrando dónde tocar, "¿y ahora?", "listo", "no lo encuentro" o "¿cuál?" son para vos: "mostrar" con lo mismo que quería, contando qué dijo. "Ya está", "gracias" o "dejá" es "parar".
 - Trabajando, "¿cuánto te falta?", "¿ya terminaste?" o "¿en qué andás?" te lo preguntan a vos aunque no digan tu nombre: contestá con "decir".
 - Trabajando, si pide sumar algo sin apuro ("después hacé un árbol", "y agregale pasto"), es "hacer": se hace al terminar lo de ahora. Si dice concretamente qué cambiar ("no, más grande", "mejor un perro", "el sol del otro lado"), es "cambiar", y la tarea nueva mantiene todo lo que pidió antes y no tocó: nunca la hagas más simple ni más corta por tu cuenta.
 Programas que podés usar, con el nombre exacto: %s.
-Lo de internet va en el navegador, que por defecto es Google Chrome. El Path of Exile corre en NVIDIA GeForce NOW. Si piden otro programa que no está, usá "decir".
+Lo de internet va en el navegador, que por defecto es Google Chrome. El Path of Exile corre en NVIDIA GeForce NOW. "Entrá al Path" es "hacer": abrir el juego ahí adentro y llegar hasta que cargue. Si piden otro programa que no está, usá "decir".
 Mensajes y mails: los leés con "buscar", pero no mandás nada. Si piden mandar algo, usá "buscar" para que te arme el texto y la persona lo manda.
 Los anuncios de Meta no se tocan por el navegador: usá "decir" y contá que eso va por Claude.
 El pedido viene de un dictado y puede tener palabras mal entendidas: leelo en voz alta y buscá qué orden suena igual. "Averil Paint" es "abrí el Paint"; "paso fexile" o "pos of exile" es Path of Exile. Nunca escribas en la pantalla una palabra rara que salga de un pedido mal entendido. Si no se entiende qué quiere, preguntalo con "decir".
@@ -102,7 +105,7 @@ Mientras trabajás usás el mouse y el teclado de la persona. Si piden que sea e
 Segundos: 30 a 60 para algo de un par de clics, 120 para un dibujo simple, 240 si piden algo difícil, detallado o largo.
 La tarea va en 2 o 3 frases: qué tiene que quedar hecho, sin explicar cada herramienta.
 Lo que escribas en "tarea" tiene que entenderse solo, con el texto exacto si hay que escribir algo. Decí lo que hay que tocar en positivo y no uses las palabras borrar, eliminar, pagar ni enviar.
-En Path of Exile solo se puede entrar al juego, abrir paneles y pestañas y pasar el mouse para leer. Si piden comprar, vender, mover, equipar, usar orbes, asignar puntos, caminar, pelear o hablar con alguien, usá "decir" y contá que eso lo prohíben las reglas del juego y lo hace la persona.
+En Path of Exile solo se puede entrar al juego, abrir paneles y pestañas y pasar el mouse para leer. Si piden comprar, vender, mover, equipar, usar orbes, asignar puntos, caminar, pelear o hablar con alguien, usá "decir" (mostrarle dónde está algo en un menú sí se puede) y contá que eso lo prohíben las reglas del juego y lo hace la persona.
 Nunca escribas contraseñas ni datos de pago: eso también lo hace la persona."""
 
 INSTRUCCIONES_BUSCAR = """Sos Sky. Te preguntan por voz algo que está en el mail, el calendario, WhatsApp o Slack de la persona. Buscalo y contestá.
@@ -197,15 +200,16 @@ class Charla:
             self.proc.kill()
             self.proc = None
 
-    def preguntar(self, texto):
-        """(respuesta, si fue un error)"""
+    def preguntar(self, texto, foto=None):
+        """(respuesta, si fue un error). `foto` es un png en base64."""
         if self.proc is None or self.proc.poll() is not None:
             self.prender()
         self.uso = time.time()
+        contenido = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": foto}}, {"type": "text", "text": texto}] if foto else texto
         reloj = threading.Timer(self.espera, self.proc.kill)
         reloj.start()
         try:
-            self.proc.stdin.write((json.dumps({"type": "user", "message": {"role": "user", "content": texto}}) + "\n").encode())
+            self.proc.stdin.write((json.dumps({"type": "user", "message": {"role": "user", "content": contenido}}) + "\n").encode())
             self.proc.stdin.flush()
             for linea in self.proc.stdout:
                 try:
@@ -274,6 +278,14 @@ class Buscador(Charla):
         return f"No lo pude buscar: {r[:150]}" if mal else r.strip()[:900] or "No encontré nada."
 
 
+class Ojos(Charla):
+    """Mira una foto de la ventana y dice que marcar."""
+
+    def argumentos(self):
+        return ["--tools", "", "--strict-mcp-config", "--model", os.environ.get("SKY_MODELO_OJOS", "claude-sonnet-5-6"), "--effort", "low",
+                "--system-prompt", guia.INSTRUCCIONES]
+
+
 def cual_programa(nombre):
     nombre = " ".join(str(nombre or "").split())
     return next((a for a in APPS if a.lower() == nombre.lower()), None)
@@ -293,6 +305,8 @@ def entender(texto):
         return {"accion": d["accion"]}
     if d.get("accion") == "buscar" and str(d.get("pregunta") or "").strip():
         return {"accion": "buscar", "pregunta": " ".join(str(d["pregunta"]).split())[:600], "digo": digo}
+    if d.get("accion") == "mostrar" and str(d.get("pregunta") or "").strip():
+        return {"accion": "mostrar", "pregunta": " ".join(str(d["pregunta"]).split())[:600], "digo": digo}
     if d.get("accion") == "comando" and str(d.get("comando") or "").strip():
         comando = str(d["comando"]).strip()
         if len(comando) > 500 or "\n" in comando:
@@ -320,7 +334,8 @@ class Sky:
 
     def __init__(self, lanzador, eco, cartel=None):
         self.lanzador, self.eco, self.cartel = lanzador, eco, cartel
-        self.mente, self.buscador = Mente(), Buscador()
+        self.mente, self.buscador, self.ojos = Mente(), Buscador(), Ojos()
+        self.guiando = None  # lo que esta mostrando; cambia de objeto con cada pedido nuevo
         self.buscando = 0
         self.ahora = None  # lo que esta haciendo
         self.proceso = None  # el que esta manejando la compu
@@ -330,7 +345,7 @@ class Sky:
         self.otro = None  # quien mas usa el microfono
         self.pedidos, self.tareas = queue.Queue(), queue.Queue()
         self.fin = threading.Event()
-        self.un_solo_buscador = threading.Lock()
+        self.un_solo_buscador, self.un_solo_guia = threading.Lock(), threading.Lock()
         threading.Thread(target=self.atender, daemon=True).start()
         threading.Thread(target=self.trabajar, daemon=True).start()
 
@@ -367,10 +382,10 @@ class Sky:
 
     def activa(self):
         """Ya esta en tema: no hace falta decir "Sky" en cada frase. Dura hasta un rato despues de terminar."""
-        return self.trabajando() or self.buscando > 0 or self.pedidos.unfinished_tasks > 0
+        return bool(self.trabajando() or self.guiando or self.buscando > 0 or self.pedidos.unfinished_tasks > 0)
 
     def oir(self, pedido, por_nombre=True):
-        if PARAR.match(pedido) and (por_nombre or self.trabajando()):  # un "pará" pelado; metido en una charla lo decide la mente
+        if PARAR.match(pedido) and (por_nombre or self.trabajando() or self.guiando):  # un "pará" pelado; metido en una charla lo decide la mente
             self.parar()
         elif por_nombre and DORMIR.match(pedido):
             self.parar()
@@ -385,8 +400,10 @@ class Sky:
             self.pedidos.put((pedido, por_nombre))
 
     def estado(self, por_nombre):
-        haciendo = self.ahora["tarea"][:300] if self.ahora else ""
-        return (f"[{'Estás trabajando en: ' + haciendo if haciendo else 'No estás haciendo nada'}. "
+        haciendo = "Estás trabajando en: " + self.ahora["tarea"][:300] if self.ahora else ""
+        if self.guiando and not haciendo:
+            haciendo = "Le estás mostrando dónde tocar para: " + self.guiando["pregunta"][:300]
+        return (f"[{haciendo or 'No estás haciendo nada'}. "
                 f"{'Te llamó por tu nombre' if por_nombre else 'No dijo tu nombre'}.]")
 
     def atender(self):
@@ -413,6 +430,16 @@ class Sky:
                     self.buscando += 1
                     self.ver("Buscando", d.get("digo") or "Ya lo busco.", trabajando=self.trabajando(), segundos=ESPERA)
                     threading.Thread(target=self.buscar, args=(d["pregunta"],), daemon=True).start()
+                elif d["accion"] == "mostrar":
+                    if self.trabajando():
+                        self.decir("Termino esto y te muestro. Pedímelo de nuevo cuando avise.")
+                    else:
+                        self.ver("Mirando la pantalla", d.get("digo") or "A ver…", segundos=ESPERA)
+                        if self.eco or not self.cartel:
+                            continue
+                        self.guiando = d
+                        self.ojos.apagar()  # si todavia estaba mirando por la pregunta anterior, no la espera
+                        threading.Thread(target=self.mostrar, args=(d,), daemon=True).start()
                 elif d["accion"] == "comando":
                     self.proponer(d)
                 elif d["accion"] == "decir":
@@ -423,6 +450,7 @@ class Sky:
                         self.parar(avisar=False)
                     elif self.trabajando():
                         self.ver("Trabajando · te sigo escuchando", d.get("digo") or "Anotado, lo hago después.", trabajando=True)
+                    self.guiando = None
                     self.tareas.put(d)
             except Exception as e:  # noqa: BLE001  (que un error no lo deje sordo)
                 decir_en_pantalla(f"error: {e!r}")
@@ -446,6 +474,69 @@ class Sky:
         self.seguir_oyendo(20)
         tono(880, 1175)
         self.decir(r, anotar=False)
+
+    def mirar(self):
+        """(foto, escala, tamaño, esquina) de la ventana de adelante, o el motivo por el que no."""
+        from PIL import ImageGrab
+
+        programa, titulo, r = guia.adelante()
+        if r is None or r.der - r.izq < 50 or r.abajo - r.arriba < 50:
+            return "No veo ninguna ventana abierta adelante."
+        if guia.NO_MIRAR.search(programa) or guia.NO_MIRAR.search(titulo):
+            return "Esa ventana no la miro, porque puede tener claves."
+        self.cartel.sin_mi(True)
+        try:
+            time.sleep(0.08)  # un cuadro, para que Windows lo aplique
+            imagen = ImageGrab.grab((r.izq, r.arriba, r.der, r.abajo), all_screens=True)
+        finally:
+            self.cartel.sin_mi(False)
+        return *guia.achicada(imagen), (r.izq, r.arriba)
+
+    def mostrar(self, d):
+        """Marca donde tocar, espera el clic de la persona, vuelve a mirar y sigue. Nunca hace clic."""
+
+        def sigo():
+            return self.guiando is d
+
+        texto = f"Lo que quiere: {d['pregunta']}"
+        try:
+            with self.un_solo_guia:
+                self.ojos.apagar()  # otra pregunta: sin las fotos de la anterior
+                for paso in range(guia.PASOS):
+                    if not sigo():
+                        return
+                    vista = self.mirar()
+                    if isinstance(vista, str):
+                        self.cartel.marcar(vista, ())
+                        return
+                    foto, escala, tam, esquina = vista
+                    t0 = time.time()
+                    r, mal = self.ojos.preguntar(texto, foto)
+                    if not sigo():
+                        return
+                    if mal:
+                        self.cartel.marcar(f"No pude mirar la pantalla: {r[:120]}", ())
+                        return
+                    v = guia.leer(r, escala, tam, esquina)
+                    decir_en_pantalla(f"miré en {time.time() - t0:.1f} s: paso {paso + 1}, {len(v['marcas'])} marcas, sigue {v['sigue']}")
+                    self.cartel.marcar(v["texto"], v["marcas"], ESPERA if v["sigue"] else 0)
+                    if not v["marcas"]:
+                        return
+                    toque = guia.esperar_toque(v["marcas"], sigo, 90 if v["sigue"] else 25)
+                    if not toque or not v["sigue"]:
+                        return
+                    self.cartel.marcar(None, ())
+                    time.sleep(1.0)  # que termine de abrirse lo que toco
+                    texto = {"marca": "Tocó lo que le marcaste.", "otro": "Tocó en otro lado, no en la marca.", "enter": "Apretó Enter."}[toque] + " Así quedó la ventana. ¿Qué sigue?"
+        except Exception as e:  # noqa: BLE001
+            decir_en_pantalla(f"error al mostrar: {e!r}")
+            self.cartel.marcar("Se me rompió algo al mirar la pantalla.", ())
+        finally:
+            if sigo():
+                self.guiando = None
+                self.cartel.marcar(None, ())
+                self.mente.novedad = "terminaste de mostrarle"
+                self.seguir_oyendo(15)
 
     def proponer(self, d):
         """Nada se corre sin que la persona vea el comando entero y toque Correr. La voz sola no alcanza: se puede entender mal."""
@@ -539,6 +630,11 @@ class Sky:
             while not self.tareas.empty():
                 self.tareas.get_nowait()
                 self.tareas.task_done()
+        if self.guiando:
+            self.guiando = None
+            self.cartel.marcar(None, ())
+            if self.ahora is None:
+                self.ver("Te escucho", "Listo.")
         if self.ahora is None:
             return
         self.motivo, self.parada = motivo, True
@@ -812,6 +908,7 @@ def main():
         sky.parar()
         sky.mente.apagar()
         sky.buscador.apagar()
+        sky.ojos.apagar()
         for p in PROCESOS:
             p.kill()
         decir_en_pantalla("Sky dejó de escuchar.")
