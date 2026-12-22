@@ -26,6 +26,9 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         # Images before the text of the last user turn, as Anthropic recommends.
         convo[-1]["content"] = blocks + convo[-1]["content"]
     payload = {"model": model, "max_tokens": max_tokens, "messages": convo, "stream": True}
+    # Fork felo: adaptive thinking (Haiku 5.5 and later) can spend the whole
+    # small planner budget and leave no text ("the planner returned no text").
+    payload["thinking"] = {"type": "disabled"}
     if system:
         payload["system"] = system
     return payload

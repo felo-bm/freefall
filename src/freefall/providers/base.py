@@ -157,7 +157,8 @@ def unreadable_reply(exc: BaseException) -> bool:
     if not isinstance(exc, ProviderError):
         return False
     text = str(exc).lower()
-    return "xml syntax error" in text or "tool call parsing failed" in text
+    # Fork felo: an empty reply (Haiku 5.5 now and then) is also safe to plan once more.
+    return "xml syntax error" in text or "tool call parsing failed" in text or "returned no text" in text
 
 
 @dataclass

@@ -12,9 +12,10 @@ Same boundary as the ChatGPT plan provider (providers/chatgpt.py):
   tokens; the CLI keeps its own state. The output is reduced to a category and
   dropped (it can hold an email address or a masked key).
 
-Only a ChatGPT sign-in can be used as a model today (`chatgpt:`). Anthropic's
-terms do not let other apps route requests through a Claude Free, Pro, Max or
-Ultra plan, so a signed-in Claude Code leads to an Anthropic API key instead.
+A ChatGPT sign-in can be used as a model (`chatgpt:`). In this fork a Claude one
+can too (`claudecode:`, providers/claude_code.py), only for the signed-in
+person's own use: Anthropic does not let a product route its users' requests
+through their Claude plans.
 There is no Antigravity route yet. Kept in step with
 app/Sources/FreefallCore/AgentAccounts.swift.
 """
@@ -91,7 +92,7 @@ CLIS = (
         "claude",
         ("auth", "status"),
         "Claude",
-        "an Anthropic API key (other apps may not use a Claude plan)",
+        "provider claudecode: (your own use only), or an Anthropic API key",
         _classify_claude,
     ),
     AgentCLI(
