@@ -1,7 +1,9 @@
 # El cartelito de Sky: abajo a la derecha, siempre a la vista mientras el microfono esta abierto. Es un boton:
-# un clic y escucha sin que haya que decir "Sky". La cruz lo apaga.
+# un clic y escucha sin que haya que decir "Sky". Arrastrandolo se mueve, y recuerda el lugar. La cruz lo apaga.
 # Solo lo toca el hilo principal; los otros piden por `mostrar`.
 import ctypes
+import json
+import pathlib
 import queue
 import tkinter as tk
 
@@ -9,10 +11,18 @@ FONDO, ENCIMA, CELESTE, LETRA, TENUE = "#0B1220", "#17263F", "#6CB8FF", "#EEF4FB
 FUENTE = "Segoe UI Variable Text"
 NO_ACTIVA, HERRAMIENTA, ATRAVESABLE = 0x08000000, 0x80, 0x20
 
+LUGAR = pathlib.Path.home() / ".sky" / "cartel.json"  # la esquina de abajo a la derecha
+
 
 class Cartel:
     def __init__(self, al_cerrar, al_tocar):
         self.pedidos = queue.Queue()
+        self.al_tocar = al_tocar
+        self.agarrado, self.movido = (0, 0), False
+        try:
+            self.esquina = tuple(int(n) for n in json.loads(LUGAR.read_text()))[:2]
+        except (OSError, ValueError, TypeError):
+            self.esquina = None
         self.vuelve = None  # el turno en que un mensaje se borra y queda solo el estado
         u = ctypes.windll.user32
         u.GetForegroundWindow.restype = ctypes.c_void_p
@@ -41,7 +51,9 @@ class Cartel:
             if parte is not cruz:
                 parte.config(cursor="hand2")
                 if parte is not self.raiz:  # un clic adentro ya le llega tambien a la ventana
-                    parte.bind("<Button-1>", lambda _: al_tocar())
+                    parte.bind("<Button-1>", self.agarrar)
+                    parte.bind("<B1-Motion>", self.arrastrar)
+                    parte.bind("<ButtonRelease-1>", self.soltar)
         self.raiz.bind("<Enter>", lambda _: self.pintar(ENCIMA))
         self.raiz.bind("<Leave>", lambda _: self.pintar(FONDO))
         self.raiz.update_idletasks()
@@ -70,15 +82,54 @@ class Cartel:
         e = u.GetWindowLongPtrW(self.ventana, -20) | NO_ACTIVA | HERRAMIENTA
         u.SetWindowLongPtrW(self.ventana, -20, e | ATRAVESABLE if atravesable else e & ~ATRAVESABLE)
 
+    def agarrar(self, e):
+        self.agarrado, self.movido = (e.x_root - self.raiz.winfo_x(), e.y_root - self.raiz.winfo_y()), False
+        self.desde = (e.x_root, e.y_root)
+
+    def arrastrar(self, e):
+        if not self.movido and max(abs(e.x_root - self.desde[0]), abs(e.y_root - self.desde[1])) < 6 * self.k:
+            return  # un clic con la mano temblando no es un arrastre
+        self.movido = True
+        x, y = e.x_root - self.agarrado[0], e.y_root - self.agarrado[1]
+        self.esquina = (x + self.raiz.winfo_width(), y + self.raiz.winfo_height())
+        self.ubicar()
+
+    def soltar(self, _):
+        if not self.movido:
+            self.al_tocar()
+            return
+        try:
+            LUGAR.parent.mkdir(exist_ok=True)
+            LUGAR.write_text(json.dumps(self.esquina))
+        except OSError:
+            pass  # queda donde lo dejo, solo que no se acuerda la proxima
+
     def ubicar(self):
+        """Crece hacia arriba y a la izquierda desde su esquina, sin salirse del monitor donde esta."""
+
         class Rect(ctypes.Structure):
             _fields_ = [(n, ctypes.c_long) for n in ("izq", "arriba", "der", "abajo")]
 
-        r = Rect()
-        ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(r), 0)  # el area libre, sin la barra de tareas
+        class Monitor(ctypes.Structure):
+            _fields_ = [("tam", ctypes.c_ulong), ("entero", Rect), ("libre", Rect), ("cual", ctypes.c_ulong)]
+
+        class Punto(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        u = ctypes.windll.user32
+        u.MonitorFromPoint.restype = ctypes.c_void_p
+        u.MonitorFromPoint.argtypes = [Punto, ctypes.c_ulong]
+        u.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         self.raiz.update_idletasks()
-        m = int(16 * self.k)
-        self.raiz.geometry(f"+{r.der - self.raiz.winfo_reqwidth() - m}+{r.abajo - self.raiz.winfo_reqheight() - m}")
+        ancho, alto, m = self.raiz.winfo_reqwidth(), self.raiz.winfo_reqheight(), int(16 * self.k)
+        info = Monitor(tam=ctypes.sizeof(Monitor))
+        # el mas cercano (2) a donde lo dejaron, por si desenchufaron ese monitor; sin lugar guardado, el principal
+        p = Punto(self.esquina[0] - ancho // 2, self.esquina[1] - alto // 2) if self.esquina else Punto(0, 0)
+        u.GetMonitorInfoW(u.MonitorFromPoint(p, 2), ctypes.byref(info))
+        r = info.libre
+        x, y = self.esquina or (r.der - m, r.abajo - m)
+        x, y = max(r.izq, min(x, r.der) - ancho), max(r.arriba, min(y, r.abajo) - alto)
+        self.raiz.geometry(f"{x:+d}{y:+d}" if x >= 0 and y >= 0 else f"+{x}+{y}")
 
     def mostrar(self, estado, texto=None, segundos=0, trabajando=False):
         """texto None deja el que esta; segundos > 0 lo borra despues de ese rato."""
