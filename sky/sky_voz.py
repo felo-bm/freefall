@@ -205,8 +205,25 @@ class Sky:
     def ver(self, estado, texto=None, segundos=0, trabajando=False):
         if self.otro and self.otro.quien and estado == "Te escucho":
             estado = f"En pausa: {self.otro.quien} usa el micrófono"
+        elif estado == "Te escucho":
+            estado = "Decí «Sky» o tocá acá"
         if self.cartel:
             self.cartel.mostrar(estado, texto, segundos, trabajando)
+
+    def llamar(self, segundos=10):
+        """Dijeron solo "Sky" o tocaron el cartelito: lo proximo que se oiga es el pedido, sin decir "Sky"."""
+        if self.otro and self.otro.quien:
+            self.ver("Te escucho", "Cuando lo suelte, tocame de nuevo.", 5)
+            return
+        hasta = self.llamado = time.time() + segundos
+        self.ver("Decime, te escucho", "", 0, self.trabajando())
+        tono(880)
+
+        def vencer():
+            if self.llamado == hasta and not self.trabajando():
+                self.ver("Te escucho")
+
+        threading.Timer(segundos + 1, vencer).start()
 
     def trabajando(self):
         return self.tarea is not None and self.tarea.poll() is None
@@ -219,9 +236,7 @@ class Sky:
             self.parar()
             self.fin.set()
         elif not pedido.strip():
-            self.llamado = time.time() + 8  # dijo "Sky" y paro: lo proximo es el pedido
-            self.ver("¿Qué hago?", "", 0, self.trabajando())
-            tono(880)
+            self.llamar()  # dijo "Sky" y paro: lo proximo es el pedido
         elif self.trabajando():
             self.decir("Estoy con lo anterior. Decime pará y arranco con esto.")
         else:
@@ -524,7 +539,7 @@ def main():
         decir_en_pantalla("Sky dejó de escuchar.")
         cartel.cerrar()
 
-    cartel = Cartel(cerrar)
+    cartel = Cartel(cerrar, lambda: threading.Thread(target=sky.llamar, daemon=True).start())
     sky = Sky(a.lanzador, a.eco, cartel)
 
     def correr():

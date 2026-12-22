@@ -1,16 +1,17 @@
-# El cartelito de Sky: abajo a la derecha, siempre a la vista mientras el microfono esta abierto. La cruz lo apaga.
+# El cartelito de Sky: abajo a la derecha, siempre a la vista mientras el microfono esta abierto. Es un boton:
+# un clic y escucha sin que haya que decir "Sky". La cruz lo apaga.
 # Solo lo toca el hilo principal; los otros piden por `mostrar`.
 import ctypes
 import queue
 import tkinter as tk
 
-FONDO, CELESTE, LETRA, TENUE = "#0B1220", "#6CB8FF", "#EEF4FB", "#8494A8"
+FONDO, ENCIMA, CELESTE, LETRA, TENUE = "#0B1220", "#17263F", "#6CB8FF", "#EEF4FB", "#8494A8"
 FUENTE = "Segoe UI Variable Text"
 NO_ACTIVA, HERRAMIENTA, ATRAVESABLE = 0x08000000, 0x80, 0x20
 
 
 class Cartel:
-    def __init__(self, al_cerrar):
+    def __init__(self, al_cerrar, al_tocar):
         self.pedidos = queue.Queue()
         self.vuelve = None  # el turno en que un mensaje se borra y queda solo el estado
         u = ctypes.windll.user32
@@ -35,6 +36,14 @@ class Cartel:
         self.estado = tk.Label(arriba, text="Preparándome…", bg=FONDO, fg=TENUE, font=(FUENTE, 9))
         self.estado.pack(side="left", padx=(int(8 * k), 0))
         self.cuerpo = tk.Label(marco, bg=FONDO, fg=LETRA, font=(FUENTE, 11), justify="left", anchor="w", wraplength=int(340 * k))
+        self.partes = [self.raiz, marco, arriba, *arriba.winfo_children(), self.cuerpo]
+        for parte in self.partes:
+            if parte is not cruz:
+                parte.config(cursor="hand2")
+                if parte is not self.raiz:  # un clic adentro ya le llega tambien a la ventana
+                    parte.bind("<Button-1>", lambda _: al_tocar())
+        self.raiz.bind("<Enter>", lambda _: self.pintar(ENCIMA))
+        self.raiz.bind("<Leave>", lambda _: self.pintar(FONDO))
         self.raiz.update_idletasks()
         u.GetParent.restype = ctypes.c_void_p
         u.GetParent.argtypes = [ctypes.c_void_p]
@@ -50,6 +59,10 @@ class Cartel:
         if antes:
             u.SetForegroundWindow(antes)  # Tk se queda con el foco al aparecer: se lo devuelve a la ventana de antes
         self.raiz.after(100, self.latido)
+
+    def pintar(self, color):
+        for parte in self.partes:
+            parte.config(bg=color)
 
     def estilo(self, atravesable):
         """Nunca saca el foco. Mientras Sky maneja la compu, ademas, los clics lo atraviesan."""
