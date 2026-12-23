@@ -78,7 +78,7 @@ INSTRUCCIONES = """Sos Sky. Una persona te habla por voz y vos decidís qué hac
 Contestá SOLO un JSON en una línea, sin markdown, con una de estas formas:
 {"accion":"buscar","pregunta":"<qué averiguar, que se entienda solo>"} (algo que está en su mail, calendario, WhatsApp o Slack: turnos, reuniones, direcciones, qué dijo alguien. Es mucho más rápido que abrir el programa: usalo siempre que alcance con leer)
 {"accion":"hacer","app":"<nombre del programa>","segundos":<30 a 240>,"tarea":"<qué hacer, en pasos que se vean en pantalla>"} (maneja UN programa con el mouse y el teclado)
-{"accion":"mostrar","pregunta":"<qué quiere encontrar, hacer o saber, que se entienda solo>"} (pregunta dónde está algo, dónde tocar, cómo se hace algo o qué es algo que tiene en la pantalla: "¿dónde cambio el volumen?", "mostrame cómo exporto esto", "¿para qué sirve este botón?". Mirás la ventana que tiene adelante y le marcás el lugar con un círculo; los clics los hace la persona. Si pide que lo hagas vos, es "hacer")
+{"accion":"mostrar","pregunta":"<qué quiere encontrar, hacer o saber, que se entienda solo>","app":"<nombre del programa, solo si nombró uno o viene hablando de uno>"} (pregunta dónde está algo, dónde tocar, cómo se hace algo o qué es algo que tiene en la pantalla: "¿dónde cambio el volumen?", "mostrame cómo exporto esto", "¿para qué sirve este botón?". Mirás la ventana que tiene adelante y le marcás el lugar con un círculo; los clics los hace la persona. Si pide que lo hagas vos, es "hacer")
 {"accion":"abrir","app":"<nombre del programa>"} (si solo piden abrirlo o volver a él)
 {"accion":"comando","comando":"<una línea de PowerShell 7>","explica":"<qué hace, en pocas palabras>"} (si piden correr algo en la terminal, o algo de la compu que sale mejor con un comando. La persona lo ve y lo aprueba con un clic. Escribí el más simple que alcance, y si borra o cambia algo, decilo en "explica". Arranca en la carpeta del usuario; toda ruta con espacios va entre comillas simples)
 {"accion":"decir","texto":"<una frase corta en castellano rioplatense>"}
@@ -202,11 +202,12 @@ class Charla:
             self.proc = None
 
     def preguntar(self, texto, foto=None):
-        """(respuesta, si fue un error). `foto` es un png en base64."""
+        """(respuesta, si fue un error). `foto` es un png en base64, o varios."""
         if self.proc is None or self.proc.poll() is not None:
             self.prender()
         self.uso = time.time()
-        contenido = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": foto}}, {"type": "text", "text": texto}] if foto else texto
+        fotos = [foto] if isinstance(foto, str) else foto or []
+        contenido = [*({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": f}} for f in fotos), {"type": "text", "text": texto}] if fotos else texto
         reloj = threading.Timer(self.espera, self.proc.kill)
         reloj.start()
         try:
@@ -282,9 +283,46 @@ class Buscador(Charla):
 class Ojos(Charla):
     """Mira una foto de la ventana y dice que marcar."""
 
+    espera = 60
+    notas = ""  # lo que hay que saber de ese programa, si tiene notas propias
+
     def argumentos(self):
         return ["--tools", "", "--strict-mcp-config", "--model", os.environ.get("SKY_MODELO_OJOS", "claude-sonnet-5-6"), "--effort", "low",
-                "--system-prompt", guia.INSTRUCCIONES]
+                *(["--system-prompt-file", self.en_archivo()] if self.notas else ["--system-prompt", guia.INSTRUCCIONES])]
+
+    def en_archivo(self):  # las notas no entran en una linea de comandos de Windows
+        f = CASA / "ojos.txt"
+        f.write_text(guia.INSTRUCCIONES + self.notas, encoding="utf-8")
+        return str(f)
+
+
+class Notas:
+    """Lo que la persona ya sabe o decidio de un programa. Sale de un script suyo, anotado en ~/.sky/consulta.json:
+    "programas": {"<proceso>": {"notas": ["python", "script.py"], "teclas": "pic", "nombre": "..."}}"""
+
+    def __init__(self):
+        self.guardadas, self.candado = {}, threading.Lock()
+
+    def de(self, programa):
+        try:
+            return json.loads((CASA / "consulta.json").read_text(encoding="utf-8")).get("programas", {}).get(programa)
+        except (OSError, ValueError):
+            return None
+
+    def traer(self, programa, vale=120):
+        c = self.de(programa)
+        if not c:
+            return ""
+        with self.candado:
+            cuando, texto = self.guardadas.get(programa, (0, ""))
+            if time.time() - cuando > vale:
+                r = subprocess.run(c["notas"], stdin=subprocess.DEVNULL, capture_output=True, timeout=40, check=False, creationflags=SIN_VENTANA | PRIMERO)
+                if r.returncode == 0 and r.stdout.strip():
+                    texto = r.stdout.decode("utf-8", errors="replace")
+                    self.guardadas[programa] = (time.time(), texto)
+                else:
+                    decir_en_pantalla(f"no pude leer las notas de {programa}: {r.stderr.decode('utf-8', errors='replace')[-200:]}")
+            return texto
 
 
 def cual_programa(nombre):
@@ -307,7 +345,7 @@ def entender(texto):
     if d.get("accion") == "buscar" and str(d.get("pregunta") or "").strip():
         return {"accion": "buscar", "pregunta": " ".join(str(d["pregunta"]).split())[:600], "digo": digo}
     if d.get("accion") == "mostrar" and str(d.get("pregunta") or "").strip():
-        return {"accion": "mostrar", "pregunta": " ".join(str(d["pregunta"]).split())[:600], "digo": digo}
+        return {"accion": "mostrar", "pregunta": " ".join(str(d["pregunta"]).split())[:600], "app": cual_programa(d.get("app")) or "", "digo": digo}
     if d.get("accion") == "comando" and str(d.get("comando") or "").strip():
         comando = str(d["comando"]).strip()
         if len(comando) > 500 or "\n" in comando:
@@ -346,6 +384,7 @@ class Sky:
         self.otro = None  # quien mas usa el microfono
         self.pedidos, self.tareas = queue.Queue(), queue.Queue()
         self.fin = threading.Event()
+        self.notas, self.antes = Notas(), []
         self.un_solo_buscador, self.un_solo_guia = threading.Lock(), threading.Lock()
         threading.Thread(target=self.atender, daemon=True).start()
         threading.Thread(target=self.trabajar, daemon=True).start()
@@ -388,6 +427,8 @@ class Sky:
     def oir(self, pedido, por_nombre=True):
         if por_nombre and self.cartel:
             self.cartel.aparecer()
+        if self.cartel and not self.eco and (por_nombre or self.guiando):
+            threading.Thread(target=self.notas.traer, args=(guia.adelante()[0],), daemon=True).start()  # que esten listas cuando hagan falta
         if PARAR.match(pedido) and (por_nombre or self.trabajando() or self.guiando):  # un "pará" pelado; metido en una charla lo decide la mente
             self.parar()
         elif por_nombre and DORMIR.match(pedido):
@@ -453,7 +494,9 @@ class Sky:
                         self.parar(avisar=False)
                     elif self.trabajando():
                         self.ver("Trabajando · te sigo escuchando", d.get("digo") or "Anotado, lo hago después.", trabajando=True)
-                    self.guiando = None
+                    if self.guiando:
+                        self.guiando = None
+                        self.cartel.marcar(None, ())
                     self.tareas.put(d)
             except Exception as e:  # noqa: BLE001  (que un error no lo deje sordo)
                 decir_en_pantalla(f"error: {e!r}")
@@ -495,6 +538,46 @@ class Sky:
             self.cartel.sin_mi(False)
         return *guia.achicada(imagen), (r.izq, r.arriba)
 
+    def cartelito(self, x, y):
+        """Foto de lo que aparecio al apoyar el mouse en ese punto."""
+        from PIL import ImageGrab
+
+        r = guia.adelante()[2]
+        ancho, alto = min(1300, r.der - r.izq), min(1000, r.abajo - r.arriba)
+        izq, arriba = max(r.izq, min(r.der - ancho, x - ancho // 2)), max(r.arriba, min(r.abajo - alto, y - alto // 2))
+        return guia.achicada(ImageGrab.grab((izq, arriba, izq + ancho, arriba + alto), all_screens=True))[0]
+
+    def leer_antes(self, v, c, sigo):
+        """Hace lo que pidio Ojos antes de contestar (tecla, rueda o mouse) y devuelve (texto, fotos) para seguir, o el motivo por el que no pudo."""
+        if not guia.quieta(sigo, lambda: self.cartel.marcar("Soltá el mouse y el teclado un segundo, así leo.", (), ESPERA)):
+            return "No pude leer: estabas usando el mouse o el teclado. Soltalos y pedímelo de nuevo."
+        self.cartel.marcar("Leyendo…", (), ESPERA)
+        if v["mouse"]:
+            self.cartel.sin_mi(True)
+            try:
+                fotos = guia.pasar_mouse(v["mouse"], self.cartelito, sigo)
+            finally:
+                self.cartel.sin_mi(False)
+            falto = f" La persona movió el mouse y quedaron {len(v['mouse']) - len(fotos)} sin leer." if len(fotos) < len(v["mouse"]) else ""
+            return (f"Estas son {len(fotos)} fotos, una por cada punto que pediste, en orden.{falto} Las coordenadas de tu respuesta van siempre sobre la foto entera anterior.", fotos)
+        if v["tecla"]:
+            if len(v["tecla"]) != 1 or v["tecla"] not in c.get("teclas", ""):
+                return ("Esa tecla no la puedo usar. Seguí con lo que ves.", [])
+            guia.tecla(v["tecla"])
+            time.sleep(2.0)
+        else:
+            guia.rueda(v["rueda"])
+            time.sleep(1.0)
+        vista = self.mirar()
+        return vista if isinstance(vista, str) else ("Así quedó la ventana. Esta es ahora la foto entera.", [vista[0]], vista)
+
+    def traer_adelante(self, programa):
+        """Lo que se pregunta es de otro programa: lo pone adelante, si no lo esta."""
+        if programa and guia.adelante()[0].lower() != programa.lower():
+            pwsh = shutil.which("pwsh") or str(pathlib.Path.home() / "AppData/Local/Programs/PowerShell7/pwsh.exe")
+            subprocess.run([pwsh, "-NoProfile", "-File", self.lanzador, "-App", programa, "-SoloAbrir"], stdin=subprocess.DEVNULL, capture_output=True, creationflags=SIN_VENTANA, timeout=60, check=False)
+            time.sleep(1.0)
+
     def mostrar(self, d):
         """Marca donde tocar, espera el clic de la persona, vuelve a mirar y sigue. Nunca hace clic."""
 
@@ -505,6 +588,13 @@ class Sky:
         try:
             with self.un_solo_guia:
                 self.ojos.apagar()  # otra pregunta: sin las fotos de la anterior
+                self.traer_adelante(next((p for p, r in DIRECTAS.items() if r.search(d.get("app") or "")), None))
+                programa = guia.adelante()[0]
+                c = self.notas.de(programa) or {}
+                sabe = self.notas.traer(programa) if c else ""
+                self.ojos.notas = guia.CON_NOTAS % (", ".join(c.get("teclas", "")) or "ninguna", sabe) if c else ""
+                if c and self.antes:
+                    texto = "Lo que ya le contestaste recién:\n" + "\n".join(self.antes) + f"\n\n{texto}"
                 for paso in range(guia.PASOS):
                     if not sigo():
                         return
@@ -521,11 +611,33 @@ class Sky:
                         self.cartel.marcar(f"No pude mirar la pantalla: {r[:120]}", ())
                         return
                     v = guia.leer(r, escala, tam, esquina)
+                    for _vuelta in range(6):
+                        if not c or not (v["mouse"] or v["tecla"] or v["rueda"]):
+                            break
+                        decir_en_pantalla(f"leo antes de contestar: mouse {len(v['mouse'])}, tecla {v['tecla']!r}, rueda {v['rueda']}")
+                        s = self.leer_antes(v, c, sigo)
+                        if not sigo():
+                            return
+                        if isinstance(s, str):
+                            self.cartel.marcar(s, ())
+                            return
+                        if len(s) == 3:
+                            foto, escala, tam, esquina = s[2]
+                        r, mal = self.ojos.preguntar(s[0] + (" Ya no podés leer más: contestá con lo que tenés." if _vuelta == 4 else ""), s[1])
+                        if not sigo():
+                            return
+                        if mal:
+                            self.cartel.marcar(f"No pude mirar la pantalla: {r[:120]}", ())
+                            return
+                        v = guia.leer(r, escala, tam, esquina)
+                    if c:
+                        self.antes = [*self.antes, f"- {d['pregunta'][:300]} -> {v['texto']}"][-4:]
+                        self.mente.novedad = f"le mostraste en pantalla y le escribiste: {v['texto'][:400]}"
                     decir_en_pantalla(f"miré en {time.time() - t0:.1f} s: paso {paso + 1}, {len(v['marcas'])} marcas, sigue {v['sigue']}")
                     self.cartel.marcar(v["texto"], v["marcas"], ESPERA if v["sigue"] else 0)
                     if not v["marcas"]:
                         return
-                    toque = guia.esperar_toque(v["marcas"], sigo, 90 if v["sigue"] else 25)
+                    toque = guia.esperar_toque(v["marcas"], sigo, 90 if v["sigue"] else 40, programa if c else "")
                     if not toque or not v["sigue"]:
                         return
                     self.cartel.marcar(None, ())
@@ -535,10 +647,11 @@ class Sky:
             decir_en_pantalla(f"error al mostrar: {e!r}")
             self.cartel.marcar("Se me rompió algo al mirar la pantalla.", ())
         finally:
+            if self.guiando in (d, None):  # si ya empezo otra, los dibujos son de esa
+                self.cartel.borrar_marcas()
             if sigo():
                 self.guiando = None
-                self.cartel.marcar(None, ())
-                self.mente.novedad = "terminaste de mostrarle"
+                self.mente.novedad = self.mente.novedad or "terminaste de mostrarle"
                 self.seguir_oyendo(15)
 
     def proponer(self, d):
@@ -655,6 +768,8 @@ class Sky:
             while not self.tareas.empty():
                 self.tareas.get_nowait()
                 self.tareas.task_done()
+        if self.cartel:
+            self.cartel.borrar_marcas()  # siempre, aunque ya no este mostrando
         if self.guiando:
             self.guiando = None
             self.cartel.marcar(None, ())

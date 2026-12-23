@@ -339,6 +339,9 @@ class Cartel:
         """Dibuja las marcas y escribe el texto. Sin marcas, borra las que haya."""
         self.pedidos.put(("Mostrando · te escucho", texto, tuple(marcas), segundos))
 
+    def borrar_marcas(self):
+        self.pedidos.put("borrar")
+
     def sin_mi(self, si):
         """Para sacar una foto de la pantalla sin lo que dibuja Sky."""
         for v in (self.ventana, self.globo.ventana, self.marcas.ventana):
@@ -368,6 +371,9 @@ class Cartel:
             if pedido is None:
                 self.raiz.destroy()
                 return
+            if pedido == "borrar":
+                self.marcas.borrar()
+                continue
             if pedido == "aparecer":
                 if self.oculto:
                     self.esconder(False)
