@@ -586,6 +586,19 @@ class Sky:
                 tono(880, 1175)
                 self.decir(aviso)
 
+    def esperar_teclas(self):
+        """Espera a que la persona suelte Shift, Ctrl, Alt y Windows, hasta 20 segundos."""
+        hasta, libre, aviso = time.time() + 20, 0, False
+        while libre < 5 and time.time() < hasta and not self.parada:
+            if any(ctypes.windll.user32.GetAsyncKeyState(t) & 0x8000 for t in (0x10, 0x11, 0x12, 0x5B, 0x5C)):
+                libre = 0
+                if not aviso:
+                    aviso = True
+                    self.ver("Esperando", "Soltá las teclas y arranco.", trabajando=True)
+            else:
+                libre += 1
+            time.sleep(0.1)
+
     def hacer(self, d):
         """Hace una tarea y devuelve lo que hay que contar, o nada si la frenaron."""
         nombre = d["app"]
@@ -596,18 +609,25 @@ class Sky:
             hasta = time.time() + ECO_S
             while time.time() < hasta and not self.parada:
                 time.sleep(0.1)
-            codigo, resumen = 0, "done | (prueba)"
+            codigo, resumen, salida = 0, "done | (prueba)", ""
         else:
             pwsh = shutil.which("pwsh") or str(pathlib.Path.home() / "AppData/Local/Programs/PowerShell7/pwsh.exe")
-            self.proceso = subprocess.Popen(
-                [pwsh, "-NoProfile", "-File", self.lanzador, *(["-App", directa] if directa else ["-AppID", APPS[nombre]]),
-                 *(["-SoloAbrir"] if solo_abrir else ["-Segundos", str(d["segundos"]), "-Tarea", d["tarea"]])],
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=SIN_VENTANA)
-            if self.parada:  # lo frenaron justo cuando arrancaba
-                self.proceso.kill()
-            salida = self.proceso.communicate()[0].decode("utf-8", errors="replace")
-            print(salida, flush=True)
-            codigo, self.proceso = self.proceso.returncode, None
+            for _ in range(3):
+                self.esperar_teclas()
+                if self.parada:
+                    codigo, salida = 1, ""
+                    break
+                self.proceso = subprocess.Popen(
+                    [pwsh, "-NoProfile", "-File", self.lanzador, *(["-App", directa] if directa else ["-AppID", APPS[nombre]]),
+                     *(["-SoloAbrir"] if solo_abrir else ["-Segundos", str(d["segundos"]), "-Tarea", d["tarea"]])],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=SIN_VENTANA)
+                if self.parada:  # lo frenaron justo cuando arrancaba
+                    self.proceso.kill()
+                salida = self.proceso.communicate()[0].decode("utf-8", errors="replace")
+                print(salida, flush=True)
+                codigo, self.proceso = self.proceso.returncode, None
+                if self.parada or "release Shift" not in salida:  # Freefall corta todo si la persona tiene Shift, Ctrl, Alt o Win
+                    break
             resumen = (re.findall(r"^Resumen: (.*?)\r?$", salida, re.M) or [""])[-1]
         como, _, que = resumen.partition(" | ")
         if self.parada:
@@ -623,6 +643,8 @@ class Sky:
             return f"Che, no pude poner {nombre} adelante."
         if codigo == 4:
             return f"Che, {nombre} lo abrí, pero no lo puedo manejar."
+        if "release Shift" in salida:
+            return "Che, no pude: tenías apretada Shift, Ctrl, Alt o Windows. Soltá las teclas y decime seguí."
         if como in ("max_turns", "timeout"):
             return "Che, quedó a medias: se me acabó el tiempo. Decime seguí y lo sigo."
         return f"Che, se frenó antes de terminar. {que}"
