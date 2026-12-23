@@ -547,6 +547,11 @@ class Sky:
         izq, arriba = max(r.izq, min(r.der - ancho, x - ancho // 2)), max(r.arriba, min(r.abajo - alto, y - alto // 2))
         return guia.achicada(ImageGrab.grab((izq, arriba, izq + ancho, arriba + alto), all_screens=True))[0]
 
+    def alrededor(self, x, y):
+        from PIL import ImageGrab
+
+        return ImageGrab.grab((x - 450, y - 350, x + 450, y + 350), all_screens=True)
+
     def leer_antes(self, v, c, sigo):
         """Hace lo que pidio Ojos antes de contestar (tecla, rueda o mouse) y devuelve (texto, fotos) para seguir, o el motivo por el que no pudo."""
         if not guia.quieta(sigo, lambda: self.cartel.marcar("Soltá el mouse y el teclado un segundo, así leo.", (), ESPERA)):
@@ -565,6 +570,20 @@ class Sky:
                 return ("Esa tecla no la puedo usar. Seguí con lo que ves.", [])
             guia.tecla(v["tecla"])
             time.sleep(2.0)
+        elif v["arrastrar"]:
+            if not c.get("arrastrar"):
+                return ("Acá no puedo arrastrar. Seguí con lo que ves.", [])
+            self.cartel.sin_mi(True)
+            try:
+                libre = guia.vacio(self.alrededor, *v["arrastrar"][0])
+                llego = libre and guia.arrastrar(*v["arrastrar"], sigo)
+            finally:
+                self.cartel.sin_mi(False)
+            if not libre:
+                return ("No arrastré: en ese punto hay algo, o no es un mapa quieto. Elegí otro lugar vacío.", [])
+            if not llego:
+                return "Corté porque moviste el mouse. Soltalo y pedímelo de nuevo."
+            time.sleep(0.7)
         else:
             guia.rueda(v["rueda"])
             time.sleep(1.0)
@@ -592,7 +611,7 @@ class Sky:
                 programa = guia.adelante()[0]
                 c = self.notas.de(programa) or {}
                 sabe = self.notas.traer(programa) if c else ""
-                self.ojos.notas = guia.CON_NOTAS % (", ".join(c.get("teclas", "")) or "ninguna", sabe) if c else ""
+                self.ojos.notas = guia.CON_NOTAS % (", ".join(c.get("teclas", "")) or "ninguna", guia.ARRASTRAR if c.get("arrastrar") else "", sabe) if c else ""
                 if c and self.antes:
                     texto = "Lo que ya le contestaste recién:\n" + "\n".join(self.antes) + f"\n\n{texto}"
                 for paso in range(guia.PASOS):
@@ -611,10 +630,10 @@ class Sky:
                         self.cartel.marcar(f"No pude mirar la pantalla: {r[:120]}", ())
                         return
                     v = guia.leer(r, escala, tam, esquina)
-                    for _vuelta in range(6):
-                        if not c or not (v["mouse"] or v["tecla"] or v["rueda"]):
+                    for _vuelta in range(12):
+                        if not c or not (v["mouse"] or v["tecla"] or v["rueda"] or v["arrastrar"]):
                             break
-                        decir_en_pantalla(f"leo antes de contestar: mouse {len(v['mouse'])}, tecla {v['tecla']!r}, rueda {v['rueda']}")
+                        decir_en_pantalla(f"leo antes de contestar: mouse {len(v['mouse'])}, tecla {v['tecla']!r}, rueda {v['rueda']}, arrastrar {v['arrastrar']}")
                         s = self.leer_antes(v, c, sigo)
                         if not sigo():
                             return
@@ -623,7 +642,7 @@ class Sky:
                             return
                         if len(s) == 3:
                             foto, escala, tam, esquina = s[2]
-                        r, mal = self.ojos.preguntar(s[0] + (" Ya no podés leer más: contestá con lo que tenés." if _vuelta == 4 else ""), s[1])
+                        r, mal = self.ojos.preguntar(s[0] + (" Ya no podés leer más: contestá con lo que tenés." if _vuelta == 10 else ""), s[1])
                         if not sigo():
                             return
                         if mal:

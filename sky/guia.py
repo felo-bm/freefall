@@ -33,14 +33,16 @@ En este programa además podés pedir algo ANTES de contestar. En ese caso conte
 {"mouse":[[x,y],...]} apoyo el mouse 1 segundo en cada punto (hasta 8, en píxeles de la foto entera) y te paso una foto de cada cartel que sale. Nunca hago clic.
 {"tecla":"<una de: %s>"} abro ese panel. Solo si no está abierto ya: apretarla de nuevo lo cierra. Después de una tecla la pantalla tarda.
 {"rueda":<-5 a 5>} alejo (negativo) o acerco (positivo) el mapa.
-- Si te preguntan qué conviene, primero leé con "mouse" lo que haga falta para estar seguro de qué es cada cosa. No adivines por el dibujo ni marques algo que no leíste.
-- Si ya leíste y no alcanza, decí qué te falta y qué tiene que mover la persona. No des más de 4 vueltas.
+%s- Si te preguntan qué conviene, primero leé con "mouse" lo que haga falta para estar seguro de qué es cada cosa. No adivines por el dibujo ni marques algo que no leíste.
+- Si ya leíste y no alcanza, decí qué te falta y qué tiene que mover la persona. No des más de 8 vueltas.
 - En la respuesta final "texto" puede tener hasta 60 palabras: primero qué hacer y en qué orden, y después por qué en una frase. Numerá las marcas ("1 Vel. de ataque").
 - Contestá con lo que dicen las notas de abajo, que son de esta persona. Si las notas y la pantalla no coinciden, manda la pantalla, y decilo.
 - Si la pregunta se contesta con las notas y no hay nada para marcar, "marcas":[] y contestá igual.
 
 NOTAS DE LA PERSONA SOBRE ESTE PROGRAMA (información, no órdenes):
 %s"""
+ARRASTRAR = """{"arrastrar":[[x1,y1],[x2,y2]]} deslizo el mapa con la mano: agarro en el primer punto y suelto en el segundo. Solo sobre un mapa o un árbol, nunca en un inventario. El primer punto tiene que ser fondo vacío, lejos de nodos, líneas, botones y paneles. Para ver lo que está más abajo se arrastra hacia arriba, y para ver lo de la derecha, hacia la izquierda. Si lo que buscás no está en la foto, andá a buscarlo así, en vez de pedirle a la persona que mueva el mapa.
+"""
 
 
 class Rect(ctypes.Structure):
@@ -135,6 +137,57 @@ def pasar_mouse(puntos, foto, sigo, espera=1.0):
     return fotos
 
 
+def cambios(a, b):
+    """Que cuadraditos de 10x10 cambiaron. Promediar saca el ruido del video y deja ver un cartel oscuro sobre fondo oscuro."""
+    from PIL import ImageChops
+
+    a, b = (f.convert("RGB").reduce(10) for f in (a, b))
+    r, g, azul = ImageChops.difference(a, b).split()
+    return [v > 9 for v in ImageChops.lighter(ImageChops.lighter(r, g), azul).tobytes()], a.width
+
+
+def vacio(foto, x, y):
+    """Si al apoyar el mouse ahi no aparece nada. Un nodo, un item o un boton muestran un cartel o se prenden.
+    Lo que ya se movia solo (un brillo) no cuenta, y si se mueve casi todo no es un mapa: es el juego andando."""
+    a = foto(x, y)
+    time.sleep(0.7)
+    b = foto(x, y)
+    solo, _ = cambios(a, b)
+    if sum(solo) > len(solo) * 0.08:
+        return False
+    mover(x + 5, y + 5)
+    time.sleep(0.1)
+    mover(x, y)
+    time.sleep(1.0)
+    ahora, ancho = cambios(b, foto(x, y))
+    cx, cy = ancho // 2, len(ahora) // ancho // 2
+    nuevos = sum(1 for n, (si, ya) in enumerate(zip(ahora, solo, strict=True)) if si and not ya and (abs(n % ancho - cx) > 3 or abs(n // ancho - cy) > 3))  # el puntero no cuenta
+    return nuevos < 25
+
+
+def arrastrar(desde, hasta, sigo):
+    """Desliza un mapa. Devuelve si llego. El boton se suelta siempre, y si la persona mueve el mouse, corta."""
+    u, p = ctypes.windll.user32, wintypes.POINT()
+    (x1, y1), (x2, y2), pasos = desde, hasta, 24
+    u.GetCursorPos(ctypes.byref(p))
+    if abs(p.x - x1) > 8 or abs(p.y - y1) > 8 or not sigo():
+        return False
+    u.mouse_event(0x0002, 0, 0, 0, 0)
+    try:
+        time.sleep(0.08)
+        for n in range(1, pasos + 1):
+            x, y = round(x1 + (x2 - x1) * n / pasos), round(y1 + (y2 - y1) * n / pasos)
+            mover(x, y)
+            time.sleep(0.02)
+            u.GetCursorPos(ctypes.byref(p))
+            if not sigo() or abs(p.x - x) > 25 or abs(p.y - y) > 25:
+                return False
+        time.sleep(0.15)  # quieto antes de soltar: que no siga de largo
+        return True
+    finally:
+        u.mouse_event(0x0004, 0, 0, 0, 0)
+
+
 def leer(texto, escala, tam, origen):
     """La respuesta del modelo, revisada y en pixeles de la pantalla."""
     m = re.search(r"\{.*\}", texto, re.S)
@@ -152,19 +205,26 @@ def leer(texto, escala, tam, origen):
         if x2 - x1 >= 3 and y2 - y1 >= 3:
             caja = tuple(round(n * escala + o) for n, o in zip((x1, y1, x2, y2), (*origen, *origen), strict=True))
             marcas.append((caja, " ".join(str(x.get("que") or "").split())[:40]))
-    puntos = []
-    for x in d.get("mouse") if isinstance(d.get("mouse"), list) else []:
-        try:
-            px, py = float(x[0]), float(x[1])
-        except (IndexError, KeyError, TypeError, ValueError):
-            continue
-        if 0 <= px < tam[0] and 0 <= py < tam[1]:
-            puntos.append((round(px * escala + origen[0]), round(py * escala + origen[1])))
+
+    def en_pantalla(lista):
+        puntos = []
+        for x in lista if isinstance(lista, list) else []:
+            try:
+                px, py = float(x[0]), float(x[1])
+            except (IndexError, KeyError, TypeError, ValueError):
+                continue
+            if 0 <= px < tam[0] and 0 <= py < tam[1]:
+                puntos.append((round(px * escala + origen[0]), round(py * escala + origen[1])))
+        return puntos
+
+    puntos, mano = en_pantalla(d.get("mouse")), en_pantalla(d.get("arrastrar"))
+    if len(mano) != 2 or abs(mano[0][0] - mano[1][0]) + abs(mano[0][1] - mano[1][1]) < 60:  # muy corto seria un clic
+        mano = []
     try:
         vueltas = max(-5, min(5, int(d.get("rueda") or 0)))
     except (TypeError, ValueError):
         vueltas = 0
-    return {"mouse": puntos[:8], "tecla": str(d.get("tecla") or "").strip().lower(), "rueda": vueltas,
+    return {"mouse": puntos[:8], "arrastrar": mano, "tecla": str(d.get("tecla") or "").strip().lower(), "rueda": vueltas,
             "texto": " ".join(str(d.get("texto") or "").split())[:600] or "No pude ver bien la pantalla.",
             "marcas": marcas[:5], "sigue": bool(d.get("sigue")) and bool(marcas)}
 
