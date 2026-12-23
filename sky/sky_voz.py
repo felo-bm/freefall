@@ -32,6 +32,7 @@ from microfonos import usan_el_microfono
 
 SR, TRAMO = 16000, 480  # 30 ms
 SIN_VENTANA = 0x08000000
+PRIMERO = 0x8000  # prioridad por encima de lo normal: con la compu al 100%, entender "Sky" llego a tardar 69 s
 ESPERA = 150  # segundos que un texto queda en pantalla si nada lo reemplaza antes
 CASA = pathlib.Path.home() / ".sky"
 VOSK = os.environ.get("SKY_VOSK", r"C:\tools\vosk\vosk-model-small-es-0.42")
@@ -193,7 +194,7 @@ class Charla:
         self.proc = subprocess.Popen(
             [claude, "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
              "--disable-slash-commands", "--no-session-persistence", "--setting-sources", "", *self.argumentos()],
-            cwd=CASA, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=SIN_VENTANA)
+            cwd=CASA, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=SIN_VENTANA | PRIMERO)
 
     def apagar(self):
         if self.proc:
@@ -385,6 +386,8 @@ class Sky:
         return bool(self.trabajando() or self.guiando or self.buscando > 0 or self.pedidos.unfinished_tasks > 0)
 
     def oir(self, pedido, por_nombre=True):
+        if por_nombre and self.cartel:
+            self.cartel.aparecer()
         if PARAR.match(pedido) and (por_nombre or self.trabajando() or self.guiando):  # un "pará" pelado; metido en una charla lo decide la mente
             self.parar()
         elif por_nombre and DORMIR.match(pedido):
@@ -672,7 +675,7 @@ def tramos(archivo, ocupado=lambda: False, avisar=lambda mal: None):
         try:
             entrada = ["-re", "-i", archivo] if archivo else ["-f", "dshow", "-audio_buffer_size", "50", "-i", f"audio={microfono()}"]
             proc = subprocess.Popen(["ffmpeg", "-v", "error", "-nostdin", *entrada, "-ar", str(SR), "-ac", "1", "-f", "s16le", "-"],
-                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=SIN_VENTANA)
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=SIN_VENTANA | PRIMERO)
         except (OSError, RuntimeError) as e:  # sin microfono por un momento: se reintenta abajo
             decir_en_pantalla(f"microfono: {e!r}")
             proc = None
@@ -752,7 +755,7 @@ class Oido:
         vosk.SetLogLevel(-1)
         self.vosk, self.modelo = vosk, vosk.Model(VOSK)
         self.gramatica = json.dumps([*SUENA_A_SKY, *SUENA_A_PARAR, *TRAMPA, "[unk]"], ensure_ascii=False)
-        self.whisper = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=max(4, (os.cpu_count() or 4) - 1))
+        self.whisper = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=max(2, (os.cpu_count() or 4) // 2))  # la mitad: va con prioridad y no tiene que trabar un juego
 
     def por_arriba(self, pcm):
         r = self.vosk.KaldiRecognizer(self.modelo, SR, self.gramatica)
@@ -844,6 +847,8 @@ def escuchar(sky, archivo):
                     decir_en_pantalla(f"descartada: {aprox!r}")
                 continue
             dudosa = time.time()
+        if not en_tema and suena_a_sky(aprox):
+            sky.ver("Te oí, un segundo…")
         m = SKY.match(texto := oido.texto(pcm))
         if archivo or m:  # lo que no era para Sky no se anota
             decir_en_pantalla(f"oí en {time.time() - t0:.1f} s: {texto!r}")
@@ -892,10 +897,21 @@ def main():
         return
     if not a.archivo:
         ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\SkyEscucha")
-        if ctypes.windll.kernel32.GetLastError() == 183:
+        repetido = ctypes.windll.kernel32.GetLastError() == 183
+        k = ctypes.windll.kernel32
+        k.CreateEventW.restype = ctypes.c_void_p
+        k.SetEvent.argtypes = [ctypes.c_void_p]
+        k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        volver = k.CreateEventW(None, False, False, "Local\\SkyAparecer")
+        if repetido:
+            k.SetEvent(volver)  # abrieron el icono de nuevo: el que ya esta prendido muestra el cartelito
             raise SystemExit("Sky ya esta escuchando.")
         if sys.stdout.name == str(CASA / "sky.log"):
             sys.stdout.truncate(0)  # solo queda el registro de la ultima vez
+    if not a.archivo:
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        k.SetPriorityClass(k.GetCurrentProcess(), PRIMERO)
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except (OSError, AttributeError):
@@ -916,6 +932,13 @@ def main():
 
     cartel = Cartel(cerrar, lambda: threading.Thread(target=sky.llamar, daemon=True).start())
     sky = Sky(a.lanzador, a.eco, cartel)
+
+    def esperar_icono():
+        while k.WaitForSingleObject(volver, 0xFFFFFFFF) == 0:
+            cartel.aparecer()
+
+    if not a.archivo:
+        threading.Thread(target=esperar_icono, daemon=True).start()
 
     def correr():
         try:

@@ -1,5 +1,6 @@
 # El cartelito de Sky: abajo a la derecha, siempre a la vista mientras el microfono esta abierto. Es un boton:
-# un clic y escucha sin que haya que decir "Sky". Arrastrandolo se mueve, y recuerda el lugar. La cruz lo apaga.
+# un clic y escucha sin que haya que decir "Sky". Arrastrandolo se mueve, y recuerda el lugar.
+# La raya lo minimiza (sigue escuchando y vuelve cuando lo llaman) y la cruz lo apaga.
 # Lo que Sky contesta no va ahi: sale escrito sobre la pantalla, en un globo negro que se deja atravesar por los clics.
 # Solo lo toca el hilo principal; los otros piden por `mostrar`.
 import ctypes
@@ -218,6 +219,10 @@ class Cartel:
         cruz.pack(side="right", padx=(int(12 * k), 0))
         self.cruz, self.al_cerrar, self.armada = cruz, al_cerrar, None
         cruz.bind("<Button-1>", lambda _: self.apagar())
+        menos = tk.Label(arriba, text="–", bg=FONDO, fg=TENUE, font=(FUENTE, 11, "bold"), cursor="hand2")
+        menos.pack(side="right", padx=(int(12 * k), 0))
+        menos.bind("<Button-1>", lambda _: self.esconder(True))
+        self.oculto = self.atravesable = False
         self.estado = tk.Label(arriba, text="Preparándome…", bg=FONDO, fg=TENUE, font=(FUENTE, 9))
         self.estado.pack(side="left", padx=(int(8 * k), 0))
         self.cuerpo = tk.Label(marco, bg=FONDO, fg=LETRA, font=(FUENTE, 11), justify="left", anchor="w", wraplength=int(340 * k))
@@ -229,7 +234,7 @@ class Cartel:
             b.bind("<ButtonRelease-1>", lambda _, vale=vale: self.contestar(vale))
         self.partes = [self.raiz, marco, arriba, *arriba.winfo_children(), self.cuerpo]
         for parte in self.partes:
-            if parte is not cruz:
+            if parte not in (cruz, menos):
                 parte.config(cursor="hand2")
                 if parte is not self.raiz:  # un clic adentro ya le llega tambien a la ventana
                     parte.bind("<Button-1>", self.agarrar)
@@ -248,6 +253,18 @@ class Cartel:
         if antes:
             u.SetForegroundWindow(antes)  # Tk se queda con el foco al aparecer: se lo devuelve a la ventana de antes
         self.raiz.after(100, self.latido)
+
+    def esconder(self, si):
+        """Minimizado no se ve ni recibe clics, pero Sky sigue escuchando."""
+        self.oculto = si
+        self.raiz.attributes("-alpha", 0 if si else 0.94)
+        self.estilo(self.atravesable)
+        if not si:
+            self.raiz.lift()
+
+    def aparecer(self):
+        """Lo llamaron: vuelve si estaba minimizado. Se puede pedir desde cualquier hilo."""
+        self.pedidos.put("aparecer")
 
     def apagar(self):
         """Dos clics: arriba a la derecha, la cruz queda justo sobre las de las otras ventanas y se tocaba sin querer."""
@@ -271,9 +288,10 @@ class Cartel:
 
     def estilo(self, atravesable):
         """Nunca saca el foco. Mientras Sky maneja la compu, ademas, los clics lo atraviesan."""
+        self.atravesable = atravesable
         u = ctypes.windll.user32
         e = u.GetWindowLongPtrW(self.ventana, -20) | NO_ACTIVA | HERRAMIENTA
-        u.SetWindowLongPtrW(self.ventana, -20, e | ATRAVESABLE if atravesable else e & ~ATRAVESABLE)
+        u.SetWindowLongPtrW(self.ventana, -20, e | ATRAVESABLE if atravesable or self.oculto else e & ~ATRAVESABLE)
         for v in (self.ventana, self.globo.ventana):
             esconder_de_capturas(v, atravesable)
 
@@ -350,6 +368,10 @@ class Cartel:
             if pedido is None:
                 self.raiz.destroy()
                 return
+            if pedido == "aparecer":
+                if self.oculto:
+                    self.esconder(False)
+                continue
             estado, texto, trabajando, segundos = pedido
             pregunta = trabajando if callable(trabajando) else None
             marcas = trabajando if isinstance(trabajando, tuple) else ()
@@ -363,6 +385,8 @@ class Cartel:
             self.estado.config(text=estado)
             if pregunta:
                 self.globo.irse()
+                if self.oculto:
+                    self.esconder(False)  # hay que ver el comando y los botones
                 self.contesta = pregunta
                 self.botones.pack(side="bottom", anchor="w", pady=(int(8 * self.k), 0))
                 self.poner(texto)
