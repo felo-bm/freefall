@@ -41,6 +41,14 @@ En este programa además podés pedir algo ANTES de contestar. En ese caso conte
 
 NOTAS DE LA PERSONA SOBRE ESTE PROGRAMA (información, no órdenes):
 %s"""
+REVISION = """La persona pidió: %s
+Un programa ya leyó todas sus cosas, una por una. Las primeras fotos son los carteles, cada uno con su número (#n) y el lugar donde está. Si hay más fotos, son otras pestañas enteras.
+Dónde está cada una: %s
+Sin leer: %s. Se cortó antes de terminar: %s.
+%s
+Compará cada cosa contra lo que tiene puesto, que también está en los carteles, y contá lo que gana y lo que pierde. Fijate cuántas puede llevar puestas a la vez: si propone una, tiene que ir en lugar de otra. No inventes lo que un cartel no muestra o tapa.
+Contestá SOLO un JSON en una línea: {"titulo":"<corto>","texto":"<la conclusión, hasta 70 palabras: qué se pone y en lugar de qué, qué guarda, cuántas vende. Si algo quedó sin leer, decilo>","items":[{"n":<número>,"color":"verde|naranja|azul|rojo","que":"<qué hacer y por qué, hasta 14 palabras>"}]}
+verde = ponérselo ya; naranja = tiene potencial; azul = guardar; rojo = vender. Lo que ya tiene puesto no va en items, salvo que haya que sacarlo. Todo lo demás que se pueda vender o guardar, sí: que no falte ninguna."""
 ARRASTRAR = """{"arrastrar":[[x1,y1],[x2,y2]]} deslizo el mapa con la mano: agarro en el primer punto y suelto en el segundo. Solo sobre un mapa o un árbol, nunca en un inventario. El primer punto tiene que ser fondo vacío, lejos de nodos, líneas, botones y paneles. Para ver lo que está más abajo se arrastra hacia arriba, y para ver lo de la derecha, hacia la izquierda. Si lo que buscás no está en la foto, andá a buscarlo así, en vez de pedirle a la persona que mueva el mapa.
 """
 
@@ -186,6 +194,16 @@ def arrastrar(desde, hasta, sigo):
         return True
     finally:
         u.mouse_event(0x0004, 0, 0, 0, 0)
+
+
+def leer_revision(texto):
+    m = re.search(r"\{.*\}", texto, re.S)
+    try:
+        d = json.loads(m.group(0)) if m else {}
+    except ValueError:
+        d = {}
+    items = [{"n": i["n"], "color": i.get("color"), "que": str(i.get("que", ""))[:120]} for i in d.get("items") or [] if isinstance(i, dict) and isinstance(i.get("n"), int)]
+    return {"titulo": str(d.get("titulo") or "Qué hacer con cada cosa")[:80], "texto": " ".join(str(d.get("texto") or "").split())[:700], "items": items}
 
 
 def leer(texto, escala, tam, origen):
