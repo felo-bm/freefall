@@ -216,7 +216,8 @@ class Cartel:
         tk.Label(arriba, text="SKY", bg=FONDO, fg=CELESTE, font=(FUENTE, 9, "bold")).pack(side="left")
         cruz = tk.Label(arriba, text="✕", bg=FONDO, fg=TENUE, font=(FUENTE, 9), cursor="hand2")
         cruz.pack(side="right", padx=(int(12 * k), 0))
-        cruz.bind("<Button-1>", lambda _: al_cerrar())
+        self.cruz, self.al_cerrar, self.armada = cruz, al_cerrar, None
+        cruz.bind("<Button-1>", lambda _: self.apagar())
         self.estado = tk.Label(arriba, text="Preparándome…", bg=FONDO, fg=TENUE, font=(FUENTE, 9))
         self.estado.pack(side="left", padx=(int(8 * k), 0))
         self.cuerpo = tk.Label(marco, bg=FONDO, fg=LETRA, font=(FUENTE, 11), justify="left", anchor="w", wraplength=int(340 * k))
@@ -247,6 +248,22 @@ class Cartel:
         if antes:
             u.SetForegroundWindow(antes)  # Tk se queda con el foco al aparecer: se lo devuelve a la ventana de antes
         self.raiz.after(100, self.latido)
+
+    def apagar(self):
+        """Dos clics: arriba a la derecha, la cruz queda justo sobre las de las otras ventanas y se tocaba sin querer."""
+        if self.armada:
+            self.raiz.after_cancel(self.armada)
+            self.al_cerrar()
+            return
+
+        def desarmar():
+            self.armada = None
+            self.cruz.config(text="✕", fg=TENUE)
+            self.ubicar()
+
+        self.cruz.config(text="¿Apagar? ✕", fg="#FF6B35")
+        self.ubicar()
+        self.armada = self.raiz.after(4000, desarmar)
 
     def pintar(self, color):
         for parte in self.partes:
